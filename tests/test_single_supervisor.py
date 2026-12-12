@@ -60,7 +60,10 @@ class SingleSupervisorTests(unittest.TestCase):
                 self.assertEqual(ctl._service_label(ctx), ctl.DEFAULT_SERVICE_LABEL)
 
     def test_launchd_managed_requires_job_pid_is_ctl(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        # Runs on Linux CI too: no real launchctl there, so pin its path.
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            ctl, "_launchctl_bin", return_value="/bin/launchctl"
+        ):
             ctx = _ctx(Path(td))
             ctx.pid_file.write_text(json.dumps({"supervisor_pid": 4242, "server_pid": 4243}), encoding="utf-8")
             with mock.patch.object(ctl, "IS_DARWIN", True), mock.patch.object(
@@ -134,10 +137,12 @@ class SingleSupervisorTests(unittest.TestCase):
     def test_render_launchd_plist_single_supervisor(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            plist = service.render_launchd_plist(home, task_name="com.azmove.signet-test")
+            with mock.patch.object(service, "_stable_signet_bin", return_value=None):
+                plist = service.render_launchd_plist(home, task_name="com.azmove.signet-test")
             self.assertIn("<string>com.azmove.signet-test</string>", plist)
             self.assertIn("ctl.py</string>", plist)
             self.assertIn("<string>run</string>", plist)
+            self.assertIn("<key>ExitTimeOut</key>", plist)
             self.assertIn("<key>EnvironmentVariables</key>", plist)
             self.assertIn("/Applications/Tailscale.app/Contents/MacOS", plist)
             self.assertIn("<key>SIGNET_SERVICE_LABEL</key>", plist)
@@ -173,3 +178,97 @@ class SingleSupervisorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SupervisorHardeningTests(unittest.TestCase):
+    def test_plist_prefers_stable_signet_entrypoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(service, "_stable_signet_bin", return_value="/Users/x/.local/bin/signet"):
+                plist = service.render_launchd_plist(Path(td), task_name="com.azmove.signet-test")
+            self.assertIn("<string>/Users/x/.local/bin/signet</string>", plist)
+            self.assertIn("<string>supervise</string>", plist)
+            self.assertNotIn("site-packages", plist)
+            self.assertNotIn("ctl.py", plist)
+
+    def test_supervise_execs_ctl_run_in_place(self) -> None:
+        with mock.patch.object(cli.os, "execv", side_effect=SystemExit(0)) as execv, self.assertRaises(SystemExit):
+            cli.main(["supervise", "--home", "/tmp/h"])
+        _exe, argv = execv.call_args[0]
+        self.assertTrue(argv[1].endswith("ctl.py"))
+        self.assertEqual(argv[2:], ["run", "--home", "/tmp/h"])
+
+    @unittest.skipIf(ctl.IS_WIN, "fcntl lock")
+    def test_legacy_lock_held_blocks_and_free_is_removed(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx = _ctx(Path(td))
+            legacy = ctx.state_dir / f"signet_{ctx.bind_port}.lock"
+            with legacy.open("a+") as old_ctl:
+                fcntl.flock(old_ctl, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertIsNone(ctl._acquire_singleton(ctx))
+            handle = ctl._acquire_singleton(ctx)
+            try:
+                self.assertIsNotNone(handle)
+                self.assertFalse(legacy.exists())
+            finally:
+                ctl._release_singleton(handle)
+
+    def test_reclaim_orphan_server_only_when_supervisor_dead(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ctx = _ctx(Path(td))
+            lg = ctl._setup_log(ctx)
+            ctx.pid_file.write_text(json.dumps({"supervisor_pid": 4242, "server_pid": 4243}), encoding="utf-8")
+            alive = {4242: False, 4243: True}
+            with mock.patch.object(ctl, "_pid_alive", side_effect=lambda p: alive.get(p, False)), mock.patch.object(
+                ctl, "_pid_is_signet", return_value=True
+            ), mock.patch.object(ctl, "_terminate_verified_pid") as term:
+                ctl._reclaim_orphan_server(ctx, lg)
+                term.assert_called_once()
+                self.assertEqual(term.call_args[0][0], 4243)
+                term.reset_mock()
+                alive[4242] = True  # live supervisor owns it: leave alone
+                ctl._reclaim_orphan_server(ctx, lg)
+                term.assert_not_called()
+
+    def test_stop_timeout_exceeds_server_drain_and_fits_exit_timeout(self) -> None:
+        from signet import server
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SIGNET_STOP_TIMEOUT", None)
+            self.assertGreater(ctl._stop_timeout_s(), server.GRACEFUL_SHUTDOWN_S + 2)
+            self.assertLess(ctl._stop_timeout_s() + 5, 30)  # plist ExitTimeOut
+
+    def test_server_sets_shutdown_event_on_signal(self) -> None:
+        import asyncio
+        import signal as _signal
+
+        import uvicorn
+
+        from signet import server
+
+        async def _run() -> None:
+            ev = asyncio.Event()
+            srv = server._make_server(uvicorn.Config(app=lambda *a: None), ev)
+            srv._signet_loop = asyncio.get_running_loop()
+            srv.handle_exit(_signal.SIGTERM, None)
+            await asyncio.wait_for(ev.wait(), timeout=1.0)
+            self.assertTrue(srv.should_exit)
+
+        asyncio.run(_run())
+
+
+class AllowlistReloadTests(unittest.TestCase):
+    def test_same_mtime_edit_is_seen(self) -> None:
+        from signet import ts_identity
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "allowlist.json"
+            path.write_text(json.dumps({"nodes": [{"node": "a.example.ts.net", "node_id": "nA", "public_key": "x"}]}))
+            al = ts_identity.Allowlist(path)
+            self.assertIsNotNone(al.lookup("a.example.ts.net"))
+            st = path.stat()
+            # Revoke, then restore the old mtime (cp -p, coarse timestamps).
+            path.write_text(json.dumps({"nodes": []}))
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertIsNone(al.lookup("a.example.ts.net"))

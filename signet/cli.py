@@ -874,6 +874,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_svc.add_argument("--task-name", default=svc.DEFAULT_TASK_NAME, help=f"Service / task name (default: {svc.DEFAULT_TASK_NAME})")
     p_svc.add_argument("--dry-run", action="store_true", help="Preview changes without modifying OS services")
 
+    p_sup = sub.add_parser(
+        "supervise",
+        help="Run the Signet supervisor in the foreground (what the OS service runs)",
+        add_help=False,
+    )
+    p_sup.add_argument("rest", nargs=argparse.REMAINDER)
+
     for passthrough in ("init", "status", "stop", "restart"):
         p_pt = sub.add_parser(passthrough, help=f"Delegate to Signet {passthrough}", add_help=False)
         p_pt.add_argument("rest", nargs=argparse.REMAINDER)
@@ -884,6 +891,11 @@ def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "supervise":
+        # exec, not a child process: the service manager's job PID must be
+        # the ctl itself, so launchd signals and reaps the real supervisor.
+        ctl = str(SIGNET_DIR / "ctl.py")
+        os.execv(sys.executable, [sys.executable, ctl, "run", *raw_argv[1:]])
     passthrough_cmds = ("init", "status", "stop", "restart")
     if raw_argv and raw_argv[0] in passthrough_cmds:
         cmd, rest = raw_argv[0], raw_argv[1:]

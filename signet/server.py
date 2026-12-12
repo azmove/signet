@@ -290,7 +290,7 @@ def main() -> None:
         ctx.runtime.get_security_profile(),
         ctx.runtime.is_setup_required(),
     )
-    uvicorn.run(
+    config = uvicorn.Config(
         default_app,
         host=ctx.bind_host,
         port=ctx.bind_port,
@@ -298,8 +298,44 @@ def main() -> None:
         access_log=False,
         limit_concurrency=ctx.limit_concurrency,
         timeout_keep_alive=30,
-        timeout_graceful_shutdown=5,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
+    _make_server(config, ctx.shutdown_event).run()
+
+
+# Kept below ctl's SIGTERM->SIGKILL wait (SIGNET_STOP_TIMEOUT, default 10s)
+# so the server always finishes its lifespan teardown before ctl escalates.
+GRACEFUL_SHUTDOWN_S = 3
+
+
+def _make_server(config, shutdown_event: asyncio.Event):
+    """uvicorn Server that sets shutdown_event as soon as a stop signal lands.
+
+    uvicorn drains open connections first and runs lifespan shutdown (where
+    shutdown_event used to be set) only afterwards.  Long-lived MCP SSE
+    streams wait on shutdown_event, so they kept the drain busy until
+    timeout_graceful_shutdown and ctl escalated to SIGKILL on every restart.
+    Setting the event at signal time lets those streams end immediately.
+    """
+    import uvicorn
+
+    class _SignetServer(uvicorn.Server):
+        _signet_loop: asyncio.AbstractEventLoop | None = None
+
+        async def startup(self, sockets=None) -> None:
+            self._signet_loop = asyncio.get_running_loop()
+            await super().startup(sockets=sockets)
+
+        def handle_exit(self, sig, frame) -> None:
+            loop = self._signet_loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(shutdown_event.set)
+                except RuntimeError:
+                    pass
+            super().handle_exit(sig, frame)
+
+    return _SignetServer(config)
 
 
 if __name__ == "__main__":

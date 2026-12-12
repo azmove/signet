@@ -230,7 +230,7 @@ class Allowlist:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
-        self._mtime: float | None = None
+        self._stamp: tuple[int, int, int, int] | None = None
         self._nodes: dict[str, dict[str, Any]] = {}
         self._by_id: dict[str, dict[str, Any]] = {}
 
@@ -238,11 +238,17 @@ class Allowlist:
         try:
             st = self.path.stat()
         except OSError:
-            self._mtime = None
+            self._stamp = None
             self._nodes = {}
             self._by_id = {}
             return
-        if self._mtime is not None and st.st_mtime == self._mtime:
+        # mtime alone misses edits: two writes inside the filesystem's
+        # timestamp granularity, or a copy that preserves mtime, would keep
+        # a revoked node allowlisted.  Key on (mtime_ns, ctime_ns, size,
+        # inode) and, like git's racy-clean check, always re-read a file
+        # modified within the last 2s.
+        stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        if stamp == self._stamp and (time.time_ns() - st.st_mtime_ns) > 2_000_000_000:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -262,7 +268,7 @@ class Allowlist:
                 by_id[node_id] = entry
         self._nodes = by_name
         self._by_id = by_id
-        self._mtime = st.st_mtime
+        self._stamp = stamp
 
     def lookup(self, node: str) -> dict[str, Any] | None:
         """Look an allowlist entry up by node name or node ID."""

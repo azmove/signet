@@ -69,6 +69,21 @@ def _get_ctl_script() -> Path:
     return (Path(__file__).resolve().parent / "ctl.py").resolve()
 
 
+def _stable_signet_bin() -> str | None:
+    """Absolute path of an installed `signet` executable that is not version-pinned."""
+    candidates = [Path.home() / ".local" / "bin" / "signet"]
+    found = shutil.which("signet")
+    if found:
+        candidates.append(Path(found))
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(Path(os.path.abspath(cand)))
+        except OSError:
+            continue
+    return None
+
+
 def _get_service_python(*, prefer_pythonw: bool = True, platform: str | None = None) -> str:
     """Return interpreter path without resolving venv symlinks away."""
     plat = platform or sys.platform
@@ -196,12 +211,24 @@ def render_launchd_plist(
     generated_path: Path | None = None,
     log_path: Path | None = None,
 ) -> str:
-    """LaunchAgent that runs ctl.py directly: launchd is the only supervisor."""
+    """LaunchAgent that runs the supervisor directly: launchd is the only supervisor.
+
+    Prefers the stable `signet supervise` entry point (the uv tool shim in
+    ~/.local/bin survives Python upgrades and reinstalls); the shim execs
+    ctl.py, so the job PID is still the ctl.  Falls back to the interpreter
+    plus ctl.py path when no `signet` executable is installed, or when an
+    explicit python_exe / ctl_script is passed.
+    """
     label = _launchd_label(task_name)
     home_res = home_dir.expanduser().resolve()
     home_str = _reject_control_chars("--home", str(home_res))
-    py_exe = _reject_control_chars("python_exe", python_exe or _get_service_python(prefer_pythonw=False, platform="darwin"))
-    ctl_py = _reject_control_chars("ctl_script", str((ctl_script or _get_ctl_script()).resolve()))
+    signet_bin = None if (python_exe or ctl_script) else _stable_signet_bin()
+    if signet_bin:
+        program = [_reject_control_chars("signet_bin", signet_bin), "supervise"]
+    else:
+        py_exe = _reject_control_chars("python_exe", python_exe or _get_service_python(prefer_pythonw=False, platform="darwin"))
+        ctl_py = _reject_control_chars("ctl_script", str((ctl_script or _get_ctl_script()).resolve()))
+        program = [py_exe, ctl_py, "run"]
     plist_name = f"{label}.plist"
     src_hint = str(generated_path) if generated_path else f"~/Library/LaunchAgents/{plist_name}"
     # launchd starts jobs with a minimal PATH; ctl/server need the same
@@ -236,9 +263,7 @@ def render_launchd_plist(
             f"  <string>{xml_escape(label)}</string>",
             "  <key>ProgramArguments</key>",
             "  <array>",
-            f"    <string>{xml_escape(py_exe)}</string>",
-            f"    <string>{xml_escape(ctl_py)}</string>",
-            "    <string>run</string>",
+            *[f"    <string>{xml_escape(arg)}</string>" for arg in program],
             "    <string>--home</string>",
             f"    <string>{xml_escape(home_str)}</string>",
             "  </array>",
@@ -257,6 +282,11 @@ def render_launchd_plist(
             "  <true/>",
             "  <key>ThrottleInterval</key>",
             "  <integer>10</integer>",
+            # launchd SIGKILLs a job this long after SIGTERM.  Keep it above
+            # ctl's own server stop wait (SIGNET_STOP_TIMEOUT, default 10s)
+            # so ctl always reaps server.py instead of orphaning it.
+            "  <key>ExitTimeOut</key>",
+            "  <integer>30</integer>",
             "  <key>StandardOutPath</key>",
             f"  <string>{xml_escape(log_str)}</string>",
             "  <key>StandardErrorPath</key>",

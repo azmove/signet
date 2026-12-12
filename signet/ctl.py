@@ -45,6 +45,19 @@ IS_DARWIN = sys.platform == "darwin"
 DEFAULT_SERVICE_LABEL = "com.azmove.signet"
 _SERVICE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 STDERR_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _stop_timeout_s() -> float:
+    """Seconds ctl waits for server.py after SIGTERM before SIGKILL.
+
+    Must exceed the server's own drain (uvicorn timeout_graceful_shutdown)
+    plus lifespan teardown, and stay below launchd's ExitTimeOut so launchd
+    never SIGKILLs ctl while it is still reaping the server (orphan risk).
+    """
+    try:
+        return max(1.0, min(25.0, float(os.environ.get("SIGNET_STOP_TIMEOUT", "10"))))
+    except ValueError:
+        return 10.0
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 if IS_WIN:
@@ -206,10 +219,22 @@ def _acquire_singleton(ctx: CtlContext):
     lock_f = (ctx.state_dir / "signet.lock").open("a+", encoding="utf-8")
     try:
         fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return lock_f
     except OSError:
         lock_f.close()
         return None
+    # Pre-1.0.1 ctl locked state/signet_<port>.lock instead.  A still-running
+    # old ctl holds that file, not ours, so check it too; once it is free it
+    # is obsolete and removed.
+    legacy = ctx.state_dir / f"signet_{ctx.bind_port}.lock"
+    if legacy.exists():
+        try:
+            with legacy.open("a+", encoding="utf-8") as legacy_f:
+                fcntl.flock(legacy_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                legacy.unlink(missing_ok=True)
+        except OSError:
+            lock_f.close()
+            return None
+    return lock_f
 
 
 def _release_singleton(handle) -> None:
@@ -544,10 +569,11 @@ def _terminate_child(proc: subprocess.Popen, lg: logging.Logger) -> None:
             proc.terminate()
         except OSError:
             pass
+    timeout_s = _stop_timeout_s()
     try:
-        proc.wait(timeout=5)
+        proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        lg.warning("Child PID=%d did not exit on SIGTERM; sending SIGKILL.", proc.pid)
+        lg.warning("Child PID=%d did not exit %.0fs after SIGTERM; sending SIGKILL.", proc.pid, timeout_s)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
@@ -610,6 +636,7 @@ def run_forever(ctx: CtlContext) -> None:
         print(f"[ERROR] {msg}", file=sys.stderr)
         sys.exit(0)
     _ensure_tailscale_serve(ctx, lg)
+    _reclaim_orphan_server(ctx, lg)
 
     h_job = _create_win_job(lg)
     failures = 0
@@ -681,6 +708,27 @@ def run_forever(ctx: CtlContext) -> None:
         if h_job:
             _KERNEL32.CloseHandle(h_job)
         _release_singleton(lock)
+
+
+def _reclaim_orphan_server(ctx: CtlContext, lg: logging.Logger) -> None:
+    """Stop a server.py left behind by a supervisor that died without reaping it.
+
+    server.py runs in its own session, so when a ctl is SIGKILLed (e.g. by
+    launchd's ExitTimeOut) the server survives, keeps the port, and every
+    new spawn fails to bind.  Called only after the singleton lock is held,
+    so no live ctl owns the recorded server: if it is still a verified
+    server.py, it is an orphan.
+    """
+    data = _read_pid_info(ctx)
+    srv_pid = int(data.get("server_pid") or 0)
+    sup_pid = int(data.get("supervisor_pid") or 0)
+    if srv_pid <= 0 or srv_pid == os.getpid():
+        return
+    if sup_pid > 0 and sup_pid != os.getpid() and _pid_alive(sup_pid) and _pid_is_signet(sup_pid, "ctl.py"):
+        return
+    if _pid_alive(srv_pid) and _pid_is_signet(srv_pid, "server.py"):
+        lg.warning("Reclaiming orphaned server.py PID=%d from a dead supervisor (PID=%d).", srv_pid, sup_pid)
+        _terminate_verified_pid(srv_pid, wait_s=_stop_timeout_s(), use_pgid=True)
 
 
 def _service_label(ctx: CtlContext) -> str:
@@ -868,7 +916,7 @@ def stop(ctx: CtlContext) -> None:
             sup_pids, srv_pids = _discover_signet_pids()
             if sup_pids or srv_pids:
                 for pid in sup_pids:
-                    _terminate_verified_pid(pid, wait_s=5.0, use_pgid=False)
+                    _terminate_verified_pid(pid, wait_s=_stop_timeout_s() + 5.0, use_pgid=False)
                 for pid in srv_pids:
                     if _pid_alive(pid):
                         _terminate_verified_pid(pid, wait_s=3.0, use_pgid=True)
@@ -913,7 +961,7 @@ def stop(ctx: CtlContext) -> None:
     # Terminate supervisor FIRST so it stops respawning and reaps its child cleanly.
     if sup_pid > 0 and sup_pid != os.getpid() and _pid_is_signet(sup_pid, "ctl.py"):
         # NEVER call os.killpg on supervisor_pid (it shares the caller's shell/CI process group).
-        _terminate_verified_pid(sup_pid, wait_s=5.0, use_pgid=False)
+        _terminate_verified_pid(sup_pid, wait_s=_stop_timeout_s() + 5.0, use_pgid=False)
 
     # Fallback: terminate verified server_pid if still alive.
     if srv_pid > 0 and srv_pid != os.getpid() and _pid_alive(srv_pid) and _pid_is_signet(srv_pid, "server.py"):
