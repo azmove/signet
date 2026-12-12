@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
@@ -499,12 +500,52 @@ def install_launchd_service(
     launchctl = shutil.which("launchctl")
     if not launchctl:
         return False, f"Wrote {plist_path}, but 'launchctl' was not found on PATH."
-    subprocess.run([launchctl, "bootout", f"{domain}/{label}"], capture_output=True, text=True, timeout=10)
-    proc = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True, timeout=15)
-    if proc.returncode != 0:
+    target = f"{domain}/{label}"
+    if _launchd_job_loaded(launchctl, target):
+        # bootout returns before launchd has finished tearing the old job
+        # down (it waits up to ExitTimeOut for the process to exit).  A
+        # bootstrap during that window fails with "5: Input/output error",
+        # which used to leave the gateway unloaded.
+        subprocess.run([launchctl, "bootout", target], capture_output=True, text=True, timeout=LAUNCHD_BOOTOUT_WAIT_S)
+        if not _wait_launchd_unloaded(launchctl, target, LAUNCHD_BOOTOUT_WAIT_S):
+            return False, (
+                f"Wrote {plist_path}, but the old job {target} was still loaded "
+                f"{LAUNCHD_BOOTOUT_WAIT_S:.0f}s after 'launchctl bootout'; not bootstrapping."
+            )
+    err = ""
+    for attempt in range(LAUNCHD_BOOTSTRAP_ATTEMPTS):
+        proc = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True, timeout=15)
+        if proc.returncode == 0:
+            return True, f"Installed and loaded macOS LaunchAgent '{label}' ({plist_path})."
         err = (proc.stderr or proc.stdout).strip()[:250]
-        return False, f"Wrote {plist_path}, but 'launchctl bootstrap' failed: {err}"
-    return True, f"Installed and loaded macOS LaunchAgent '{label}' ({plist_path})."
+        if _launchd_job_loaded(launchctl, target):
+            # Some launchctl versions report an error although the job did load.
+            return True, f"Installed and loaded macOS LaunchAgent '{label}' ({plist_path})."
+        if attempt + 1 < LAUNCHD_BOOTSTRAP_ATTEMPTS:
+            time.sleep(1.0)
+    return False, f"Wrote {plist_path}, but 'launchctl bootstrap' failed: {err}"
+
+
+LAUNCHD_BOOTOUT_WAIT_S = 40.0  # > plist ExitTimeOut (30s)
+LAUNCHD_BOOTSTRAP_ATTEMPTS = 5
+
+
+def _launchd_job_loaded(launchctl: str, target: str) -> bool:
+    try:
+        res = subprocess.run([launchctl, "print", target], capture_output=True, text=True, check=False, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return res.returncode == 0
+
+
+def _wait_launchd_unloaded(launchctl: str, target: str, timeout_s: float) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if not _launchd_job_loaded(launchctl, target):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
 
 
 def uninstall_launchd_service(task_name: str = DEFAULT_TASK_NAME, *, dry_run: bool = False) -> tuple[bool, str]:

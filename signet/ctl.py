@@ -538,6 +538,49 @@ def _terminate_verified_pid(pid: int, *, wait_s: float = 3.5, use_pgid: bool = F
             pass
 
 
+def _request_child_stop(proc: subprocess.Popen, lg: logging.Logger) -> None:
+    """Ask server.py to stop without waiting (safe inside a signal handler)."""
+    if IS_WIN:
+        try:
+            subprocess.run(
+                [cfg.resolve_system_binary("taskkill"), "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def _force_kill_child(proc: subprocess.Popen, lg: logging.Logger) -> None:
+    """Escalation timer: SIGKILL server.py if it is still unreaped."""
+    if proc.returncode is not None:
+        return
+    lg.warning("Child PID=%d did not exit %.0fs after SIGTERM; sending SIGKILL.", proc.pid, _stop_timeout_s())
+    if IS_WIN:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _terminate_child(proc: subprocess.Popen, lg: logging.Logger) -> None:
     if proc.poll() is not None:
         return
@@ -650,13 +693,27 @@ def run_forever(ctx: CtlContext) -> None:
     current_proc: subprocess.Popen | None = None
     stopping = False
 
+    stop_timer: threading.Timer | None = None
+
     def _on_signal(signum: int, _frame) -> None:
-        nonlocal stopping
+        # Never wait on the child in here: the handler runs on the main
+        # thread while it sits in current_proc.wait(), which holds Popen's
+        # waitpid lock.  A nested proc.wait(timeout) can never take that lock,
+        # so it never reaps the (already exited) server and always "times
+        # out" into SIGKILL.  Signal the child and return; the interrupted
+        # wait() resumes, reaps it, and the loop exits on `stopping`.
+        nonlocal stopping, stop_timer
+        if stopping:
+            return
         stopping = True
         lg.info("Received signal %d; shutting down Signet cleanly.", signum)
-        if current_proc is not None and current_proc.poll() is None:
-            _terminate_child(current_proc, lg)
-        raise SystemExit(0)
+        proc = current_proc
+        if proc is None or proc.returncode is not None:
+            raise SystemExit(0)
+        _request_child_stop(proc, lg)
+        stop_timer = threading.Timer(_stop_timeout_s(), _force_kill_child, args=(proc, lg))
+        stop_timer.daemon = True
+        stop_timer.start()
 
     signal.signal(signal.SIGTERM, _on_signal)
 
@@ -704,6 +761,8 @@ def run_forever(ctx: CtlContext) -> None:
                     _terminate_child(current_proc, lg)
             else:
                 _terminate_child(current_proc, lg)
+        if stop_timer is not None:
+            stop_timer.cancel()
         ctx.pid_file.unlink(missing_ok=True)
         if h_job:
             _KERNEL32.CloseHandle(h_job)

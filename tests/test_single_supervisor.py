@@ -272,3 +272,102 @@ class AllowlistReloadTests(unittest.TestCase):
             path.write_text(json.dumps({"nodes": []}))
             os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
             self.assertIsNone(al.lookup("a.example.ts.net"))
+
+
+@unittest.skipIf(ctl.IS_WIN, "POSIX signals")
+class CtlSignalStopTests(unittest.TestCase):
+    def test_sigterm_stops_ctl_and_child_without_sigkill(self) -> None:
+        """Regression: the SIGTERM handler used to proc.wait() while the main
+        thread's interrupted wait() held Popen's waitpid lock, so the exited
+        child was never reaped and ctl always escalated to SIGKILL."""
+        import signal as _signal
+        import sys
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _ctx(home)
+            script = f"""
+import subprocess, sys
+from pathlib import Path
+from signet import ctl
+home = Path({str(home)!r})
+ctx = ctl.CtlContext(home_dir=home, env_file=home / "signet.env", state_dir=home / "state",
+    log_dir=home / "logs", pid_file=home / "state" / "signet.pid",
+    stderr_log=home / "logs" / "signet_stderr.log", bind_port=8788,
+    local_health="http://127.0.0.1:8788/health")
+ctl._ensure_tailscale_serve = lambda *a, **k: None
+ctl._spawn_gateway = lambda *a, **k: subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+ctl.run_forever(ctx)
+"""
+            proc = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, "SIGNET_STOP_TIMEOUT": "10"})
+            pid_file = home / "state" / "signet.pid"
+            deadline = time.monotonic() + 10
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists())
+            child = json.loads(pid_file.read_text(encoding="utf-8"))["server_pid"]
+            t0 = time.monotonic()
+            proc.send_signal(_signal.SIGTERM)
+            rc = proc.wait(timeout=8)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            self.assertLess(elapsed, 3.0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child, 0)
+            log = (home / "logs" / "signet_ctl.log").read_text(encoding="utf-8")
+            self.assertNotIn("SIGKILL", log)
+
+
+class LaunchdInstallRaceTests(unittest.TestCase):
+    def _run_install(self, script):
+        """script: list of (argv[1], returncode) consumed in order."""
+        calls: list[list[str]] = []
+        seq = list(script)
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            verb, rc = seq.pop(0)
+            self.assertEqual(cmd[1], verb, f"unexpected call {cmd} (calls so far {calls})")
+            return _completed(rc)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            fake_user = Path(td) / "user"
+            with mock.patch.object(service, "render_launchd_plist", return_value="<plist/>"), mock.patch.object(
+                service.shutil, "which", return_value="/bin/launchctl"
+            ), mock.patch.object(service.subprocess, "run", side_effect=fake_run), mock.patch.object(
+                service.time, "sleep"
+            ), mock.patch.object(service.Path, "home", return_value=fake_user):
+                ok, msg = service.install_launchd_service(home)
+        self.assertEqual(seq, [], f"unused script entries; calls={calls}")
+        return ok, msg, calls
+
+    def test_waits_for_bootout_before_bootstrap(self) -> None:
+        ok, msg, calls = self._run_install(
+            [("print", 0), ("bootout", 0), ("print", 0), ("print", 0), ("print", 113), ("bootstrap", 0)]
+        )
+        self.assertTrue(ok, msg)
+        verbs = [c[1] for c in calls]
+        self.assertLess(verbs.index("bootout"), verbs.index("bootstrap"))
+        self.assertEqual(verbs[verbs.index("bootstrap") - 1], "print")
+
+    def test_retries_bootstrap_eio(self) -> None:
+        ok, msg, _ = self._run_install(
+            [("print", 113), ("bootstrap", 5), ("print", 113), ("bootstrap", 0)]
+        )
+        self.assertTrue(ok, msg)
+
+    def test_fresh_install_skips_bootout(self) -> None:
+        ok, msg, calls = self._run_install([("print", 113), ("bootstrap", 0)])
+        self.assertTrue(ok, msg)
+        self.assertNotIn("bootout", [c[1] for c in calls])
+
+    def test_gives_up_after_attempts(self) -> None:
+        script = [("print", 113)]
+        for _ in range(service.LAUNCHD_BOOTSTRAP_ATTEMPTS):
+            script += [("bootstrap", 5), ("print", 113)]
+        ok, msg, _ = self._run_install(script)
+        self.assertFalse(ok)
+        self.assertIn("bootstrap", msg)
