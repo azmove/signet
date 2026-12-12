@@ -12,7 +12,7 @@ Muse 云端通过 Tailscale 内网连接本机 Signet 的远程 MCP，从而访�
 - 当前权限：Power，可读写文件并执行命令。
 - 当前启动方式：开机自启，launchd 是唯一监督者（LaunchAgent `com.azmove.signet` 直接运行 `ctl.py run --home ~/.signet`，网关退出自动拉起）；换代码后手动重启用 `signet restart`（见下）。
 - 运行中的网关：Signet 1.0.0，从仓库根目录 `uv tool install --force --reinstall .` 安装。独立项目，不依赖上游（致谢见 README 末尾，许可证见 LICENSE）。
-- 白名单：`~/.signet/allowlist.json`，目前只有 Muse 虚拟机一台；改白名单不用重启，自动重载。
+- 白名单：`~/.signet/allowlist.json`，目前有 Muse 虚拟机和 Hark 沙箱两台（Hark 的接入见 [connect-hark.md](connect-hark.md)）；改白名单不用重启，自动重载。
 
 Signet 提供命令行和本机 Web 控制台，不需要独立的 Mac 图形应用。
 

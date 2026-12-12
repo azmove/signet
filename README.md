@@ -57,7 +57,7 @@ python3 scripts/signet-sign.py pubkey <私钥文件>   # 查看已有私钥的�
 
 把打印出的公钥连同节点名、node_id 加进白名单（在 Mac 本机控制台 UI 里添加，或直接改 `allowlist.json`）。新节点自己加不了白名单——把公钥、节点名、node_id 发给 Mac 的主人添加。客户端每个请求按上面的三头格式签名即可；`signet-sign.py call` 可以签名发测试请求。丢了私钥就从白名单删掉那一行。
 
-目前白名单里只有 Muse 虚拟机（`muse.example.ts.net`）一台。
+目前白名单里有 Muse 虚拟机（`muse.example.ts.net`）和 Hark 沙箱（`hark-sandbox.example.ts.net`）两台。
 
 ## 目录结构
 
@@ -67,7 +67,8 @@ python3 scripts/signet-sign.py pubkey <私钥文件>   # 查看已有私钥的�
 - `scripts/stop.sh` — bootout LaunchAgent 任务停止网关（保留 serve 配置）
 - `allowlist.json.example` — 白名单格式示例
 - `tests/` — 测试（`tests/test_ts_identity.py` 是身份鉴权的）
-- `docs/Muse连接本地目录.md` — 连接、启动、排错完整说明
+- `docs/connect-muse.md` — Muse 连接、启动、排错完整说明
+- `docs/connect-hark.md` — Hark（云端沙箱，用户态 Tailscale + SOCKS5）接入说明
 - `docs/mcp-features.md` — 24 个工具的功能列表与权限说明
 - `templates/`、`native/`、`init.py`、`AGENTS.md`、`CHANGELOG.md`、`SECURITY.md` — 项目文件
 
