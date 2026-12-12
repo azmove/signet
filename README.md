@@ -40,8 +40,8 @@ uv tool install --force --reinstall .
 
 ```bash
 SIGNET_IDENTITY_AUTH=1        # Tailscale 身份 + 签名鉴权（默认开）
-SIGNET_OAUTH_ENABLED=1        # 过渡期保留，见下
-SIGNET_MASTER_TOKEN_ENABLED=1 # 过渡期保留作 break-glass，见下
+SIGNET_OAUTH_ENABLED=0        # 已关闭，见下
+SIGNET_MASTER_TOKEN_ENABLED=0 # 已关闭，见下
 ```
 
 白名单在 `~/.signet/allowlist.json`（0600，不在仓库里；格式示例见 `allowlist.json.example`），也可以在控制台 UI 里增删节点：
@@ -52,9 +52,9 @@ SIGNET_MASTER_TOKEN_ENABLED=1 # 过渡期保留作 break-glass，见下
 
 改白名单不用重启，网关按文件 mtime 自动重载。
 
-### 过渡配置（当前状态）
+### 过渡配置（已关闭）
 
-2026-12-12 切流时先开了过渡配置：identity 签名、OAuth、master token 三条路都开着。原因是 Hark 还在走 OAuth、还没有签名密钥，现在关 OAuth 会把它锁在外面。等 Hark 生成密钥对、换上签名客户端、公钥加进白名单之后，把上面两个开关改成 `0` 并 `signet restart`，就只剩签名一条路。master token 的最终去留（拿掉还是留作 break-glass）单独定。
+2026-12-12 切流当天短暂开过 OAuth + master token 兜底，之后已关闭（两个开关均为 `0`），现在只有签名一条路。开关保留在代码里仅作紧急回退，平时不要打开。
 
 ## 加一台机器
 
@@ -65,7 +65,7 @@ python3 scripts/signet-sign.py keygen <私钥文件>   # 生成密钥对，打�
 python3 scripts/signet-sign.py pubkey <私钥文件>   # 查看已有私钥的公钥
 ```
 
-把打印出的公钥连同节点名、node_id 加进白名单。客户端每个请求按上面的三头格式签名即可；`signet-sign.py call` 可以签名发测试请求。丢了私钥就从白名单删掉那一行。
+把打印出的公钥连同节点名、node_id 加进白名单（在 Mac 本机控制台 UI 里添加，或直接改 `allowlist.json`）。新节点自己加不了白名单——把公钥、节点名、node_id 发给 Mac 的主人添加。客户端每个请求按上面的三头格式签名即可；`signet-sign.py call` 可以签名发测试请求。丢了私钥就从白名单删掉那一行。
 
 目前白名单里只有 Muse 虚拟机（`muse.example.ts.net`）一台。
 
