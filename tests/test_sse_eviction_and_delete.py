@@ -77,7 +77,6 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_dir = Path(self._tmp.name)
         self.api_token = "tok_" + secrets.token_hex(24)
-        self.store = mcp_server.OAuthStore(self.tmp_dir / "oauth.db", self.api_token)
         self.hub = mcp_server.MCPNotificationHub(max_global=64, max_per_session=8)
         self.auth_failures: list[str] = []
         self.audit_events: list[tuple[str, str, str, int, dict]] = []
@@ -89,13 +88,11 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
                 return True, None
             return False, JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
 
-        routes = mcp_server.build_mcp_and_oauth_routes(
-            oauth_store=self.store,
+        routes = mcp_server.build_mcp_routes(
             workspace_root=self.tmp_dir,
             public_url_configured="https://gw.example",
             bind_port=8787,
             trusted_proxy_hops=1,
-            api_token=self.api_token,
             check_auth=_check_auth,
             record_auth_failure=lambda ip: self.auth_failures.append(ip),
             is_ip_rate_limited=lambda ip: ip in self.rate_limited_ips,
@@ -117,7 +114,7 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
                 "POST",
                 "/mcp",
                 payload={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
-                headers={"Authorization": f"Bearer {self.api_token}"},
+                headers={"Authorization": f"Bearer {self.api_token}", "X-Signet-Node": "sse-test-node", "X-Signet-Timestamp": "1700000000", "X-Signet-Signature": "AAAA"},
             )
         )
         self.assertEqual(st, 200)
@@ -204,7 +201,7 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
                 self.app,
                 "DELETE",
                 "/mcp",
-                headers={"Authorization": f"Bearer {self.api_token}", "Mcp-Session-Id": sid},
+                headers={"Authorization": f"Bearer {self.api_token}", "X-Signet-Node": "sse-test-node", "X-Signet-Timestamp": "1700000000", "X-Signet-Signature": "AAAA", "Mcp-Session-Id": sid},
             )
             await asyncio.sleep(0)
             self.assertEqual(st, 200)
@@ -288,24 +285,27 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
         self.assertEqual(st_blocked, 429)
         self.assertNotIn("www-authenticate", hdrs_blocked)
 
-    def test_oauth_revoke_clears_issued_sessions_and_closes_streams(self) -> None:
+    def test_close_all_clears_issued_sessions_and_closes_streams(self) -> None:
         sid = self._init_session()
 
         async def _run() -> None:
             q = self.hub.subscribe(f"sid:{sid}")
             assert q is not None
-            self.store.revoke_all_tokens()
+            self.hub.close_all()
             await asyncio.sleep(0)
             self.assertIsNone(q.get_nowait())
             self.assertEqual(self.hub.active_count(), 0)
 
+            # The session itself is still issued (hub close_all only drops
+            # streams), so an unauthenticated DELETE still tears down a
+            # re-subscribed stream for that sid.
             q_after = self.hub.subscribe(f"sid:{sid}")
             assert q_after is not None
             st, _, raw = await _asgi_request(self.app, "DELETE", "/mcp", headers={"Mcp-Session-Id": sid})
             await asyncio.sleep(0)
             self.assertEqual((st, raw), (204, b""))
-            self.assertTrue(q_after.empty())
-            self.assertEqual(self.hub.active_count(), 1)
+            self.assertIsNone(q_after.get_nowait())
+            self.assertEqual(self.hub.active_count(), 0)
 
         asyncio.run(_run())
 
@@ -325,7 +325,7 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
         ]
         self.assertEqual(len(noop_audits), 1)
 
-    def test_authenticated_delete_clears_cached_client_name_across_rotated_tokens(self) -> None:
+    def test_authenticated_delete_clears_cached_client_name_across_nodes(self) -> None:
         tok_old = "tok_old_" + secrets.token_hex(16)
         tok_new = "tok_new_" + secrets.token_hex(16)
         seen_client_names: list[str | None] = []
@@ -337,13 +337,11 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
                 return True, None
             return False, JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
 
-        routes = mcp_server.build_mcp_and_oauth_routes(
-            oauth_store=self.store,
+        routes = mcp_server.build_mcp_routes(
             workspace_root=self.tmp_dir,
             public_url_configured="https://gw.example",
             bind_port=8787,
             trusted_proxy_hops=1,
-            api_token=tok_new,
             check_auth=_check_auth_multi,
             record_auth_failure=lambda _ip: None,
             is_ip_rate_limited=lambda _ip: False,
@@ -366,7 +364,7 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
                     "method": "initialize",
                     "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "cursor-ide"}},
                 },
-                headers={"Authorization": f"Bearer {tok_old}"},
+                headers={"Authorization": f"Bearer {tok_old}", "X-Signet-Node": "node-old", "X-Signet-Timestamp": "1700000000", "X-Signet-Signature": "AAAA"},
             )
         )
         self.assertEqual(st_init, 200)
@@ -380,7 +378,7 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
                 "POST",
                 "/mcp",
                 payload={"jsonrpc": "2.0", "id": 2, "method": "ping"},
-                headers={"Authorization": f"Bearer {tok_old}", "Mcp-Session-Id": sid},
+                headers={"Authorization": f"Bearer {tok_old}", "X-Signet-Node": "node-old", "X-Signet-Timestamp": "1700000000", "X-Signet-Signature": "AAAA", "Mcp-Session-Id": sid},
             )
         )
         self.assertEqual(st_ping, 200)
@@ -392,7 +390,7 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
                 app,
                 "DELETE",
                 "/mcp",
-                headers={"Authorization": f"Bearer {tok_new}", "Mcp-Session-Id": sid},
+                headers={"Authorization": f"Bearer {tok_new}", "X-Signet-Node": "node-new", "X-Signet-Timestamp": "1700000000", "X-Signet-Signature": "AAAA", "Mcp-Session-Id": sid},
             )
         )
         self.assertEqual(st_del, 200)
@@ -404,7 +402,7 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
                 "POST",
                 "/mcp",
                 payload={"jsonrpc": "2.0", "id": 3, "method": "ping"},
-                headers={"Authorization": f"Bearer {tok_old}", "Mcp-Session-Id": sid},
+                headers={"Authorization": f"Bearer {tok_old}", "X-Signet-Node": "node-old", "X-Signet-Timestamp": "1700000000", "X-Signet-Signature": "AAAA", "Mcp-Session-Id": sid},
             )
         )
         self.assertIsNone(seen_client_names[-1])

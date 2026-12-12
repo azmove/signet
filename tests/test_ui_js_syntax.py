@@ -65,11 +65,9 @@ def _build_minimal_ui_app() -> Starlette:
 
     routes = local_ui.build_local_ui_routes(
         bind_port=8787,
-        api_token="unit_dummy_token_value_1234567890abcdef",
         get_overview=lambda: {"ok": True},
         set_writes_paused=lambda p: bool(p),
         cancel_job=_noop_async,
-        revoke_all_oauth=lambda: 0,
         audit_event=lambda *_a, **_kw: None,
     )
     return Starlette(routes=routes)

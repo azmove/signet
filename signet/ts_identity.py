@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """
-Tailscale-identity authentication for the Signet fork.
-
-Replaces OAuth 2.1 + master-token Bearer auth (see redesign plan
-`signet-tailscale-identity-redesign.md`):
+Tailscale-identity authentication for Signet (the only auth mechanism).
 
 - The caller's real tailnet IP comes from the existing `_client_ip` logic
   (X-Forwarded-For is trusted only when the TCP peer is 127.0.0.1/::1).
@@ -31,7 +28,9 @@ import base64
 import hashlib
 import heapq
 import json
+import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -44,11 +43,31 @@ HEADER_SIGNATURE = "x-signet-signature"
 
 SIGNATURE_MAX_SKEW_S = 60
 REPLAY_CACHE_MAX_ENTRIES = 10_000
+REPLAY_CACHE_MAX_PER_NODE = 2_500
 WHOIS_TIMEOUT_S = 5.0
 WHOIS_CACHE_TTL_S = 300.0
 WHOIS_NEGATIVE_TTL_S = 60.0
 
 _NODE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+# Strict timestamp shape: int() alone would accept "1_797_000_000", spaces
+# and signs; a signing client only ever sends plain decimal seconds.
+_TIMESTAMP_RE = re.compile(r"^[0-9]{1,12}$")
+
+# Author names a remote caller may never claim (reserved for local/human
+# identities in audit trails and collaboration state).
+RESERVED_ALIASES = frozenset(
+    {
+        "human",
+        "chief",
+        "system",
+        "admin",
+        "local-ui",
+        "local_ui",
+        "overseer",
+        "root",
+        "coordinator",
+    }
+)
 
 
 def canonical_string(method: str, path: str, timestamp: int, body: bytes) -> bytes:
@@ -104,19 +123,41 @@ class ReplayCache:
     A signature is retained through the end of its timestamp validity
     window (``signed_timestamp + SIGNATURE_MAX_SKEW_S``, inclusive), so an
     identical signed request cannot be replayed while it would otherwise
-    still pass the timestamp check.  Expired entries are pruned on use;
-    when the size cap is reached, expired entries go first and then the
-    entry expiring soonest.
+    still pass the timestamp check.  Expired entries are pruned on use.
+
+    Fail closed at capacity: when the global cap or the per-node cap is
+    full of unexpired entries, new signatures are REJECTED instead of
+    evicting still-valid entries (an evicted signature would become
+    replayable).  Normal traffic never approaches these caps; a full
+    cache means something is wrong.  The per-node cap also stops one
+    node from crowding out every other node's replay records.
     """
 
-    def __init__(self, max_entries: int = REPLAY_CACHE_MAX_ENTRIES) -> None:
+    def __init__(
+        self,
+        max_entries: int = REPLAY_CACHE_MAX_ENTRIES,
+        max_per_node: int = REPLAY_CACHE_MAX_PER_NODE,
+    ) -> None:
         if max_entries <= 0:
             raise ValueError("max_entries must be positive")
+        if max_per_node <= 0:
+            raise ValueError("max_per_node must be positive")
         self.max_entries = max_entries
+        self.max_per_node = max_per_node
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, bytes], float] = {}
+        self._per_node: dict[str, int] = {}
         self._expiry_heap: list[tuple[float, int, tuple[str, bytes]]] = []
         self._seq = 0
+
+    def _drop_locked(self, key: tuple[str, bytes]) -> None:
+        if self._entries.pop(key, None) is not None:
+            node = key[0]
+            remaining = self._per_node.get(node, 1) - 1
+            if remaining > 0:
+                self._per_node[node] = remaining
+            else:
+                self._per_node.pop(node, None)
 
     def _prune_locked(self, now: float) -> None:
         # Expiry is inclusive: at now == expires_at the signed timestamp is
@@ -124,7 +165,7 @@ class ReplayCache:
         while self._expiry_heap and self._expiry_heap[0][0] < now:
             expires_at, _seq, key = heapq.heappop(self._expiry_heap)
             if self._entries.get(key) == expires_at:
-                del self._entries[key]
+                self._drop_locked(key)
 
     def prune(self, now: float) -> None:
         """Drop entries whose validity window has ended."""
@@ -133,35 +174,34 @@ class ReplayCache:
 
     def check_and_record(
         self, node: str, signature: bytes, expires_at: float, now: float
-    ) -> bool:
+    ) -> str:
         """Atomically record a verified signature.
 
-        Returns True for a first use, False if this exact (node, signature)
-        was already recorded and has not expired (a replay).
+        Returns "ok" for a first use, "replay" if this exact
+        (node, signature) was already recorded and has not expired, or
+        "full" if the cache is at capacity with unexpired entries
+        (fail closed; nothing is evicted or recorded).
         """
         key = (node, signature)
         with self._lock:
             self._prune_locked(now)
             if key in self._entries:
-                return False
-            while len(self._entries) >= self.max_entries:
-                evicted = False
-                while self._expiry_heap:
-                    old_expiry, _seq, old_key = heapq.heappop(self._expiry_heap)
-                    if self._entries.get(old_key) == old_expiry:
-                        del self._entries[old_key]
-                        evicted = True
-                        break
-                if not evicted:
-                    break
+                return "replay"
+            if (
+                len(self._entries) >= self.max_entries
+                or self._per_node.get(node, 0) >= self.max_per_node
+            ):
+                return "full"
             self._entries[key] = expires_at
+            self._per_node[node] = self._per_node.get(node, 0) + 1
             self._seq += 1
             heapq.heappush(self._expiry_heap, (expires_at, self._seq, key))
-            return True
+            return "ok"
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._per_node.clear()
             self._expiry_heap.clear()
 
     def __len__(self) -> int:
@@ -241,11 +281,44 @@ _WHOIS_CACHE: dict[str, tuple[float, dict[str, str] | None]] = {}
 _WHOIS_LOCK = threading.Lock()
 
 
+_TAILSCALE_BIN: str | None = None
+_TAILSCALE_BIN_LOCK = threading.Lock()
+
+
+def _tailscale_bin() -> str | None:
+    """Resolve the tailscale CLI to an absolute path once and lock it in.
+
+    Authentication depends on whois output, so the binary must not be
+    picked up from a mutable PATH on every call.  SIGNET_TAILSCALE_BIN
+    overrides the lookup (must be an absolute, executable path).
+    Returns None when no usable binary is found (fail closed).
+    """
+    global _TAILSCALE_BIN
+    with _TAILSCALE_BIN_LOCK:
+        if _TAILSCALE_BIN is not None:
+            return _TAILSCALE_BIN or None
+        override = os.environ.get("SIGNET_TAILSCALE_BIN", "").strip()
+        if override:
+            resolved = override if os.path.isabs(override) else ""
+        else:
+            resolved = shutil.which("tailscale") or ""
+        if resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+            _TAILSCALE_BIN = resolved
+        else:
+            # Cache the negative result too: a missing binary is a config
+            # error, not something to re-probe on every request.
+            _TAILSCALE_BIN = ""
+        return _TAILSCALE_BIN or None
+
+
 def _run_whois(ip: str) -> str | None:
     """Run `tailscale whois <ip>`; returns stdout or None on failure/timeout."""
+    binary = _tailscale_bin()
+    if binary is None:
+        return None
     try:
         proc = subprocess.run(
-            ["tailscale", "whois", ip],
+            [binary, "whois", ip],
             capture_output=True,
             text=True,
             timeout=WHOIS_TIMEOUT_S,
@@ -312,6 +385,18 @@ def _header(headers: Any, name: str) -> str:
     return str(lowered.get(name.lower(), "") or "").strip()
 
 
+def _header_raw(headers: Any, name: str) -> str:
+    """Header lookup WITHOUT stripping, for strict format validation."""
+    try:
+        value = headers.get(name)
+        if value:
+            return str(value)
+    except Exception:
+        pass
+    lowered = {str(k).lower(): v for k, v in dict(headers).items()}
+    return str(lowered.get(name.lower(), "") or "")
+
+
 def has_identity_headers(headers) -> bool:
     """True when all three Tailscale-identity headers are present and non-empty."""
     return bool(
@@ -338,21 +423,20 @@ def verify_tailscale_request(
     Returns (node_name, "ok") on success, else (None, reason) where reason
     is one of: missing_identity_headers, bad_timestamp, stale_timestamp,
     node_not_allowlisted, whois_failed, whois_node_mismatch,
-    bad_signature, signing_unavailable, replay.
+    bad_signature, signing_unavailable, replay, replay_cache_full.
     """
     current_time = time.time() if now is None else now
     cache = _REPLAY_CACHE if replay_cache is None else replay_cache
     node = _header(headers, HEADER_NODE)
-    ts_raw = _header(headers, HEADER_TIMESTAMP)
+    ts_raw = _header_raw(headers, HEADER_TIMESTAMP)
     sig = _header(headers, HEADER_SIGNATURE)
     if not node or not ts_raw or not sig:
         return None, "missing_identity_headers"
     if not _NODE_NAME_RE.match(node):
         return None, "node_not_allowlisted"
-    try:
-        ts = int(ts_raw)
-    except ValueError:
+    if not _TIMESTAMP_RE.match(ts_raw):
         return None, "bad_timestamp"
+    ts = int(ts_raw)
     if abs(int(current_time) - ts) > SIGNATURE_MAX_SKEW_S:
         return None, "stale_timestamp"
     cache.prune(current_time)
@@ -362,15 +446,12 @@ def verify_tailscale_request(
     public_key = str(entry.get("public_key", "")).strip()
     if not public_key:
         return None, "bad_signature"
-    info = resolve_node(ip)
-    if info is None:
-        return None, "whois_failed"
-    entry_id = str(entry.get("node_id", "")).strip()
-    if info.get("name") != node and not (entry_id and info.get("id") == entry_id):
-        return None, "whois_node_mismatch"
     _, pub_cls = _load_ed25519()
     if pub_cls is None:
         return None, "signing_unavailable"
+    # Cheap check first: verify the Ed25519 signature (microseconds)
+    # before spawning the `tailscale whois` subprocess, so junk-signed
+    # requests from any tailnet node cannot drive subprocess execution.
     canonical = canonical_string(method, path, ts, body)
     if not verify_signature(public_key, canonical, sig):
         return None, "bad_signature"
@@ -378,11 +459,20 @@ def verify_tailscale_request(
         raw_sig = base64.b64decode(sig, validate=True)
     except Exception:
         return None, "bad_signature"
+    info = resolve_node(ip)
+    if info is None:
+        return None, "whois_failed"
+    entry_id = str(entry.get("node_id", "")).strip()
+    if info.get("name") != node and not (entry_id and info.get("id") == entry_id):
+        return None, "whois_node_mismatch"
     # Only fully verified signatures are recorded, so failed attempts cannot
     # poison the cache against the legitimate request.  The atomic
     # check-and-record also closes the concurrent-replay race.
-    if not cache.check_and_record(
+    outcome = cache.check_and_record(
         node, raw_sig, ts + SIGNATURE_MAX_SKEW_S, current_time
-    ):
+    )
+    if outcome == "replay":
         return None, "replay"
+    if outcome == "full":
+        return None, "replay_cache_full"
     return node, "ok"

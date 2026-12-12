@@ -13,6 +13,12 @@ from signet import config as cfg
 from signet import mcp_server, server
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_request(
     app: Any,
     method: str,
@@ -28,8 +34,9 @@ async def _asgi_request(
         hdrs.append((b"content-type", b"application/json"))
         hdrs.append((b"content-length", str(len(body)).encode("ascii")))
     if token:
-        hdrs.append((b"authorization", f"Bearer {token}".encode("ascii")))
-    for k, v in (headers or {}).items():
+        for _k, _v in sign_headers(method, path, body).items():
+            hdrs.append((_k.lower().encode("ascii"), _v.encode("ascii")))
+    for k, v in translate_auth_headers(headers, method, path, body).items():
         hdrs.append((k.lower().encode("latin-1"), v.encode("latin-1")))
     scope = {
         "type": "http",

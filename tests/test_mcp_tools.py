@@ -1,4 +1,4 @@
-"""Unit tests for OAuthStore concurrency, family revocation, redirect validation, pairing codes, and MCP tools/instructions."""
+"""Unit tests for MCP tool registry counts/gating and initialize instructions."""
 
 from __future__ import annotations
 
@@ -21,15 +21,10 @@ from starlette.applications import Starlette
 import signet
 from signet import mcp_server, office_ops
 
-
-def _pkce_pair() -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(40)
-    challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
-        .rstrip(b"=")
-        .decode("ascii")
-    )
-    return verifier, challenge
+try:
+    from tests import translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import translate_auth_headers  # type: ignore[no-redef]
 
 
 async def _asgi_post_json(
@@ -39,6 +34,7 @@ async def _asgi_post_json(
     headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     body = json.dumps(payload).encode("utf-8")
+    headers = translate_auth_headers(headers, "POST", path, body)
     raw_headers = [
         (b"host", b"127.0.0.1:8787"),
         (b"content-type", b"application/json"),
@@ -85,177 +81,13 @@ async def _asgi_post_json(
     return status, resp_headers, b"".join(chunks)
 
 
-class TestOAuthAndMcp(unittest.TestCase):
+class TestMcpTools(unittest.TestCase):
     def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory(prefix="signet_oauth_unit_")
-        self.db_path = Path(self._td.name) / "oauth.db"
-        self.api_token = secrets.token_hex(32)
-        self.store = mcp_server.OAuthStore(self.db_path, self.api_token, refresh_grace_sec=0.08)
-        self.cb_uri = "https://client.example/oauth/callback"
-        self.client_id = self.store.register_client("UnitClient", [self.cb_uri])["client_id"]
+        self._td = tempfile.TemporaryDirectory(prefix="signet_mcp_tools_")
+        self.api_token = "tok_" + secrets.token_hex(24)
 
     def tearDown(self) -> None:
         self._td.cleanup()
-
-    def test_concurrent_exchange_code_and_consume_csrf_single_winner(self) -> None:
-        n_threads = 12
-
-        # 1. Concurrent consume_csrf race -> strictly 1 winner
-        verifier, challenge = _pkce_pair()
-        csrf_tok = self.store.create_csrf(self.client_id, self.cb_uri, challenge)
-        barrier1 = threading.Barrier(n_threads)
-        csrf_results: list[bool] = []
-        lock = threading.Lock()
-
-        def _race_csrf() -> None:
-            barrier1.wait()
-            ok = self.store.consume_csrf(csrf_tok, self.client_id, self.cb_uri, challenge)
-            with lock:
-                csrf_results.append(ok)
-
-        threads = [threading.Thread(target=_race_csrf) for _ in range(n_threads)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=5)
-        self.assertEqual(len(csrf_results), n_threads)
-        self.assertEqual(sum(1 for r in csrf_results if r), 1, f"Expected strictly 1 CSRF winner, got {csrf_results}")
-
-        # 2. Concurrent exchange_code race -> strictly 1 winner
-        code = self.store.create_code(
-            client_id=self.client_id,
-            redirect_uri=self.cb_uri,
-            code_challenge=challenge,
-            resource="https://gw.example/mcp",
-            scope="mcp:tools",
-        )
-        barrier2 = threading.Barrier(n_threads)
-        ex_results: list[dict | None] = []
-
-        def _race_exchange() -> None:
-            barrier2.wait()
-            res = self.store.exchange_code(
-                code=code,
-                client_id=self.client_id,
-                redirect_uri=self.cb_uri,
-                code_verifier=verifier,
-            )
-            with lock:
-                ex_results.append(res)
-
-        threads2 = [threading.Thread(target=_race_exchange) for _ in range(n_threads)]
-        for t in threads2:
-            t.start()
-        for t in threads2:
-            t.join(timeout=5)
-        winners = [r for r in ex_results if r is not None]
-        self.assertEqual(len(winners), 1, f"Expected strictly 1 exchange_code winner, got {len(winners)}")
-
-    def test_post_grace_refresh_family_revocation_spares_independent_session(self) -> None:
-        revoked_hits = 0
-
-        def _on_revoke() -> None:
-            nonlocal revoked_hits
-            revoked_hits += 1
-
-        self.store.add_on_revoke_callback(_on_revoke)
-
-        # Session A
-        va, ca = _pkce_pair()
-        code_a = self.store.create_code(
-            client_id=self.client_id,
-            redirect_uri=self.cb_uri,
-            code_challenge=ca,
-            resource="",
-            scope="mcp:tools",
-        )
-        tok_a1 = self.store.exchange_code(code=code_a, client_id=self.client_id, redirect_uri=self.cb_uri, code_verifier=va)
-        self.assertIsNotNone(tok_a1)
-        assert tok_a1 is not None
-
-        # Independent Session B (same client, separate family_id)
-        vb, cb = _pkce_pair()
-        code_b = self.store.create_code(
-            client_id=self.client_id,
-            redirect_uri=self.cb_uri,
-            code_challenge=cb,
-            resource="",
-            scope="mcp:tools",
-        )
-        tok_b1 = self.store.exchange_code(code=code_b, client_id=self.client_id, redirect_uri=self.cb_uri, code_verifier=vb)
-        self.assertIsNotNone(tok_b1)
-        assert tok_b1 is not None
-
-        # Rotate Session A once -> tok_a2
-        tok_a2 = self.store.refresh(refresh_token=tok_a1["refresh_token"], client_id=self.client_id)
-        self.assertIsNotNone(tok_a2)
-        assert tok_a2 is not None
-        self.assertTrue(self.store.verify_access_token(tok_a2["access_token"]))
-        self.assertTrue(self.store.verify_access_token(tok_b1["access_token"]))
-
-        # Wait past refresh_grace_sec (0.08s), then replay stale tok_a1 refresh_token
-        time.sleep(0.14)
-        replayed = self.store.refresh(refresh_token=tok_a1["refresh_token"], client_id=self.client_id)
-        self.assertIsNone(replayed)
-
-        # Entire Session A family revoked + callback fired
-        self.assertFalse(self.store.verify_access_token(tok_a2["access_token"]))
-        self.assertIsNone(self.store.refresh(refresh_token=tok_a2["refresh_token"], client_id=self.client_id))
-        self.assertGreaterEqual(revoked_hits, 1)
-
-        # Independent Session B MUST remain completely intact
-        self.assertTrue(self.store.verify_access_token(tok_b1["access_token"]))
-        tok_b2 = self.store.refresh(refresh_token=tok_b1["refresh_token"], client_id=self.client_id)
-        self.assertIsNotNone(tok_b2)
-
-    def test_validate_redirect_uri(self) -> None:
-        for bad in (
-            "https://good.example@evil.example/cb",
-            "https://user:pass@good.example/cb",
-            "ms-msdt:/foo",
-            "search-ms:query=foo",
-            "javascript:alert(1)",
-            "data:text/html,hi",
-            "file:///etc/passwd",
-            "http://evil.example/cb",
-            "https://good.example\\evil.example/cb",
-            "https://good.example/cb\r\nX-Inject: 1",
-            "",
-        ):
-            with self.subTest(bad=bad):
-                self.assertFalse(mcp_server._validate_redirect_uri(bad))
-
-        for good in (
-            "https://claude.ai/api/mcp/auth_callback",
-            "http://127.0.0.1:8080/callback",
-            "http://localhost:3000/cb",
-            "cursor://anysphere.cursor-retrieval/callback",
-        ):
-            with self.subTest(good=good):
-                self.assertTrue(mcp_server._validate_redirect_uri(good))
-
-    def test_pairing_code_format_single_use_and_expiry(self) -> None:
-        res = self.store.create_pairing_code(ttl_sec=120)
-        code = res["code"]
-        self.assertRegex(code, r"^[A-Z0-9]{4}-[A-Z0-9]{4}$")
-        self.assertEqual(res["ttl_sec"], 120)
-
-        # Single-use: first consume succeeds, second fails
-        self.assertTrue(self.store.consume_pairing_code(code))
-        self.assertFalse(self.store.consume_pairing_code(code))
-        self.assertFalse(self.store.consume_pairing_code("XXXX-YYYY"))
-
-        # Expiry test (backdate expires_at in SQLite so test is instant)
-        res2 = self.store.create_pairing_code(ttl_sec=120)
-        with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn:
-            conn.execute("UPDATE pairing_codes SET expires_at = ?", (int(time.time()) - 5,))
-            conn.commit()
-        self.assertFalse(self.store.consume_pairing_code(res2["code"]))
-
-        # Revocation clears active pairing codes
-        res3 = self.store.create_pairing_code(ttl_sec=120)
-        self.store.revoke_all_tokens()
-        self.assertFalse(self.store.consume_pairing_code(res3["code"]))
 
     def test_list_effective_tool_names_counts_and_gating(self) -> None:
         ro_off = int(office_ops.has_office_read_support())
@@ -322,13 +154,11 @@ class TestOAuthAndMcp(unittest.TestCase):
         self.assertEqual(mcp_server.MCP_SERVER_VERSION, signet.__version__)
 
     def test_dynamic_turn0_initialize_instructions(self) -> None:
-        routes = mcp_server.build_mcp_and_oauth_routes(
-            oauth_store=self.store,
+        routes = mcp_server.build_mcp_routes(
             workspace_root=Path("/demo/ws"),
             public_url_configured="https://gw.example",
             bind_port=8787,
             trusted_proxy_hops=1,
-            api_token=self.api_token,
             check_auth=lambda _req: (True, None),
             record_auth_failure=lambda _ip: None,
             is_ip_rate_limited=lambda _ip: False,

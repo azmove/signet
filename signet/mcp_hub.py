@@ -208,7 +208,7 @@ def _default_kill_tree(pid: int) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                [cfg.resolve_system_binary("taskkill"), "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
                 timeout=5,
                 creationflags=CREATE_NO_WINDOW,
@@ -2391,7 +2391,7 @@ class McpHub:
                 )
             except Exception:
                 pass
-            raise TimeoutError(f"MCP server '{rt.name}' method '{method}' timed out after {timeout_sec:.1f}s")
+            raise TimeoutError(f"MCP server '{rt.name}' method '{method}' timed out after {timeout_sec:.1f}s") from None
         except asyncio.CancelledError:
             rt.pending.pop(req_id, None)
             try:

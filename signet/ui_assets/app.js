@@ -924,31 +924,16 @@ function renderOverview(d) {
 
   // Tailscale identity auth: status pills + allowlisted nodes
   const ident = (d.identity && typeof d.identity === "object") ? d.identity : {};
-  const identityOn = typeof d.identity_auth_enabled === "boolean" ? d.identity_auth_enabled : !!ident.identity_auth_enabled;
-  const oauthOn = typeof d.oauth_enabled === "boolean" ? d.oauth_enabled : !!ident.oauth_enabled;
-  const masterOn = typeof d.master_token_enabled === "boolean" ? d.master_token_enabled : !!ident.master_token_enabled;
   const allowNodes = Array.isArray(d.allowlist_nodes)
     ? d.allowlist_nodes
     : (Array.isArray(ident.allowlist_nodes) ? ident.allowlist_nodes : []);
   setText("identity-count-pill", allowNodes.length + " " + L.identityCountUnit);
   const signingPill = document.getElementById("identity-signing-pill");
   if (signingPill) {
-    signingPill.className = "pill " + (identityOn ? "ok" : "warn");
-    signingPill.textContent = identityOn ? L.identitySigningOn : L.identitySigningOff;
+    signingPill.className = "pill ok";
+    signingPill.textContent = L.identitySigningOn;
   }
-  const oauthPill = document.getElementById("identity-oauth-pill");
-  if (oauthPill) {
-    oauthPill.hidden = !oauthOn;
-    oauthPill.className = "pill warn";
-    oauthPill.textContent = L.identityOauthFallback;
-  }
-  const masterPill = document.getElementById("identity-master-pill");
-  if (masterPill) {
-    masterPill.hidden = !masterOn;
-    masterPill.className = "pill warn";
-    masterPill.textContent = L.identityMasterFallback;
-  }
-  const idSig = currentLang + "|" + identityOn + "|" + oauthOn + "|" + masterOn + "|" + JSON.stringify(allowNodes);
+  const idSig = currentLang + "|" + JSON.stringify(allowNodes);
   if (idSig !== lastSig.identity) {
     lastSig.identity = idSig;
     const nodesEl = document.getElementById("identity-nodes-wrap");

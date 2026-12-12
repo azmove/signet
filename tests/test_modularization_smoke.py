@@ -18,6 +18,12 @@ from signet.routes import build_rest_routes
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_post_mcp(app: Any, token: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     scope = {
@@ -33,7 +39,7 @@ async def _asgi_post_mcp(app: Any, token: str, payload: dict[str, Any]) -> tuple
             (b"host", b"127.0.0.1:8787"),
             (b"content-type", b"application/json"),
             (b"content-length", str(len(body)).encode("ascii")),
-            (b"authorization", f"Bearer {token}".encode("ascii")),
+            *[(k.lower().encode("ascii"), v.encode("ascii")) for k, v in sign_headers("POST", "/mcp", body).items()],
         ],
         "client": ("127.0.0.1", 54321),
         "server": ("127.0.0.1", 8787),
@@ -110,9 +116,7 @@ class TestModularizationSmoke(unittest.TestCase):
             "MCP_DESKTOP_HANDOFF_TOOL_DEFINITION",
             "MCP_OFFICE_READ_TOOL_DEFINITION",
             "MCP_OFFICE_WRITE_TOOL_DEFINITION",
-            "OAuthStore",
-            "_validate_redirect_uri",
-            "build_mcp_and_oauth_routes",
+            "build_mcp_routes",
         )
         for name in expected_mcp_symbols:
             self.assertTrue(hasattr(mcp_server, name), f"signet.mcp_server missing {name}")
@@ -174,7 +178,7 @@ class TestModularizationSmoke(unittest.TestCase):
 
                 self.assertIsNot(ctx1, ctx2)
                 self.assertIsNot(ctx1.notify_hub, ctx2.notify_hub)
-                self.assertIsNot(ctx1.oauth_store, ctx2.oauth_store)
+                self.assertIsNot(ctx1.ts_allowlist, ctx2.ts_allowlist)
                 self.assertIsNot(ctx1.runtime, ctx2.runtime)
 
                 async def _check() -> None:
@@ -208,7 +212,7 @@ class TestModularizationSmoke(unittest.TestCase):
                             "query_string": b"",
                             "headers": [
                                 (b"host", b"127.0.0.1:8787"),
-                                (b"authorization", f"Bearer {tok1}".encode("ascii")),
+                                *[(k.lower().encode("ascii"), v.encode("ascii")) for k, v in sign_headers("GET", "/v1/spec").items()],
                             ],
                             "client": ("127.0.0.1", 54321),
                             "server": ("127.0.0.1", 8787),

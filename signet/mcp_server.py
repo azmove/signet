@@ -7,7 +7,7 @@ All implementation modules now live under `signet/mcp/`:
 - `signet.mcp.instructions`: Turn-0 `initialize.instructions` builder (`<= 1400` chars).
 - `signet.mcp.dispatch`: JSON-RPC 2.0 dispatch, internal handler routing, and metrics.
 - `signet.mcp.transport`: `MCPNotificationHub`, `_ManagedSSEResponse`, and Streamable HTTP handlers.
-- `signet.mcp`: per-app `MCPServerRuntime` container and `build_mcp_and_oauth_routes(...)`.
+- `signet.mcp`: per-app `MCPServerRuntime` container and `build_mcp_routes(...)`.
 
 Retains `import time` so `mock.patch.object(mcp_server.time, "monotonic", ...)` stays live.
 """
@@ -17,7 +17,7 @@ from __future__ import annotations
 import time  # noqa: F401 - preserved for monkeypatch compatibility (test_sse_eviction_and_delete.py)
 
 from . import office_ops  # noqa: F401 - preserved for backward compatibility
-from .mcp import MCPServerRuntime, build_mcp_and_oauth_routes
+from .mcp import MCPServerRuntime, build_mcp_routes
 from .mcp.dispatch import (
     DEFAULT_MCP_VERSION,
     MAX_NON_STREAM_JOB_WAIT_SEC,
@@ -61,54 +61,14 @@ from .mcp.transport import (
     _SERVER_ISSUED_SESSION_ID_RE,
     log,
 )
-from .oauth_server import (
-    MAX_ACTIVE_PAIRING_CODES,
-    MAX_DCR_PER_IP_5M,
-    MAX_FORM_BODY_BYTES,
-    MAX_OAUTH_CLIENTS,
-    MAX_OAUTH_TOKENS,
-    OAUTH_ACCESS_TTL_S,
-    OAUTH_CODE_TTL_S,
-    OAUTH_CSRF_TTL_S,
-    OAUTH_PAIRING_TTL_S,
-    OAUTH_REFRESH_GRACE_S,
-    OAUTH_REFRESH_TTL_S,
-    OAUTH_ROTATED_REPLAY_RETENTION_S,
-    PAIRING_CODE_ALPHABET,
-    RESERVED_ALIASES,
-    OAuthStore,
-    _FORBIDDEN_REDIRECT_SCHEMES,
-    _PAIRING_CODE_RE,
-    _SAFE_HOST_RE,
-    _SAFE_SCHEME_RE,
-    _consent_headers,
-    _cors_headers,
-    _extract_basic_client_id,
-    _no_store_json,
-    _pkce_s256,
-    _preflight_handler,
-    _read_bounded_bytes,
-    _redirect_display_host,
-    _render_consent_html,
-    _resolve_public_base_url,
-    _sha256_hex,
-    _validate_redirect_uri,
-    _workspace_display_label,
-    build_auth_server_metadata,
-    build_oauth_routes,
-    build_protected_resource_metadata,
-)
+from .mcp.transport import _cors_headers, _no_store_json, _preflight_handler, _read_bounded_bytes, _resolve_public_base_url, _sha256_hex
+from .ts_identity import RESERVED_ALIASES
 
 __all__ = [
     "DEFAULT_MCP_VERSION",
     "LITE_DISABLED_TOOLSETS",
-    "MAX_ACTIVE_PAIRING_CODES",
-    "MAX_DCR_PER_IP_5M",
-    "MAX_FORM_BODY_BYTES",
     "MAX_ISSUED_SESSIONS",
     "MAX_NON_STREAM_JOB_WAIT_SEC",
-    "MAX_OAUTH_CLIENTS",
-    "MAX_OAUTH_TOKENS",
     "MAX_SESSION_CLIENT_NAMES",
     "MCPNotificationHub",
     "MCPServerRuntime",
@@ -120,16 +80,7 @@ __all__ = [
     "MCP_SERVER_VERSION",
     "MCP_SHELL_TOOL_DEFINITION",
     "MCP_TOOL_DEFINITIONS",
-    "OAUTH_ACCESS_TTL_S",
-    "OAUTH_CODE_TTL_S",
-    "OAUTH_CSRF_TTL_S",
-    "OAUTH_PAIRING_TTL_S",
-    "OAUTH_REFRESH_GRACE_S",
-    "OAUTH_REFRESH_TTL_S",
-    "OAUTH_ROTATED_REPLAY_RETENTION_S",
     "OPTIONAL_TOOLSET_TOOLS",
-    "OAuthStore",
-    "PAIRING_CODE_ALPHABET",
     "RESERVED_ALIASES",
     "SSE_MAX_GLOBAL_STREAMS",
     "SSE_MAX_SESSION_STREAMS",
@@ -139,34 +90,20 @@ __all__ = [
     "UNAUTH_DELETE_RATE_WINDOW_S",
     "V096_SLIMMING_SAVED_CHARS_PER_NATIVE_TOOL",
     "VALID_OPTIONAL_TOOLSETS",
-    "_FORBIDDEN_REDIRECT_SCHEMES",
     "_MUTATING_MCP_TOOLS",
     "_ManagedSSEResponse",
-    "_PAIRING_CODE_RE",
     "_SAFE_CLIENT_HDR_RE",
-    "_SAFE_HOST_RE",
-    "_SAFE_SCHEME_RE",
     "_SAFE_SESSION_ID_RE",
     "_SERVER_ISSUED_SESSION_ID_RE",
     "_TOOL_TO_OPTIONAL_TOOLSET",
     "_compact_json",
-    "_consent_headers",
     "_cors_headers",
-    "_extract_basic_client_id",
     "_no_store_json",
-    "_pkce_s256",
     "_preflight_handler",
     "_read_bounded_bytes",
-    "_redirect_display_host",
-    "_render_consent_html",
     "_resolve_public_base_url",
     "_sha256_hex",
-    "_validate_redirect_uri",
-    "_workspace_display_label",
-    "build_auth_server_metadata",
-    "build_mcp_and_oauth_routes",
-    "build_oauth_routes",
-    "build_protected_resource_metadata",
+    "build_mcp_routes",
     "compute_schema_saved_chars",
     "estimate_schema_tokens",
     "get_optional_toolset_schema_costs",

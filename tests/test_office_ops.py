@@ -76,6 +76,12 @@ async def _asgi_lifespan(app: Starlette):
         await task
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_json(
     app: Starlette,
     method: str,
@@ -87,6 +93,7 @@ async def _asgi_json(
     port: int = 18940,
 ) -> tuple[int, dict[str, str], Any]:
     raw_body = json.dumps(json_body).encode("utf-8") if json_body is not None else b""
+    headers = translate_auth_headers(headers, method, path, raw_body, query)
     hdr_list: list[tuple[bytes, bytes]] = [(b"host", f"127.0.0.1:{port}".encode("latin-1"))]
     if json_body is not None:
         hdr_list.append((b"content-type", b"application/json"))
@@ -566,7 +573,7 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                             "path": "reports/q4.xlsx",
                             "sheet": "Metrics",
                             "cells": {"B2": 9.25},
-                            "append_rows": [["LeakTest", 0, f"key={fake_sk} gw={tok}"]],
+                            "append_rows": [["LeakTest", 0, f"key={fake_sk} gw=Bearer {tok}"]],
                         },
                         headers=auth,
                     )

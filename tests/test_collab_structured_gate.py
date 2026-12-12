@@ -43,7 +43,7 @@ class TestCollabStructuredGate(unittest.TestCase):
 
     def _post(self, **kwargs):
         kwargs.setdefault("author", "agent-a")
-        kwargs.setdefault("principal_id", "oauth:test")
+        kwargs.setdefault("principal_id", "tailscale:test")
         return self.store.post_message(**kwargs)
 
     def test_free_form_posts_unchanged_by_default(self) -> None:
@@ -113,7 +113,7 @@ class TestCollabStructuredGate(unittest.TestCase):
         )
         conn.execute(
             "INSERT INTO collab_posts (thread_id, author, principal_id, body, created_at, expires_at)"
-            " VALUES ('default', 'agent-a', 'oauth:test', 'legacy post', ?, ?)",
+            " VALUES ('default', 'agent-a', 'tailscale:test', 'legacy post', ?, ?)",
             (now, now + 86400),
         )
         conn.commit()
@@ -126,7 +126,7 @@ class TestCollabStructuredGate(unittest.TestCase):
             self.assertEqual(items[0]["structured"], {})
             res = store.post_message(
                 body="new blocker", kind="blocked", structured=dict(BLOCKED),
-                author="agent-a", principal_id="oauth:test",
+                author="agent-a", principal_id="tailscale:test",
             )
             self.assertEqual(res["post"]["structured"], BLOCKED)
         finally:
@@ -205,7 +205,7 @@ class TestCollabStructuredGate(unittest.TestCase):
                 INSERT INTO collab_posts (
                     thread_id, scope, kind, author, principal_id, trust_tier,
                     body, created_at, expires_at
-                ) VALUES ('t3', 'global', 'done', 'agent-a', 'oauth:test', 'agent', 'old done', ?, ?)
+                ) VALUES ('t3', 'global', 'done', 'agent-a', 'tailscale:test', 'agent', 'old done', ?, ?)
                 """,
                 (now - 7200, now - 60),
             )
@@ -215,6 +215,12 @@ class TestCollabStructuredGate(unittest.TestCase):
         inbox_after_expired = self.store.blocker_inbox(scope="global")
         self.assertIn("blocker with expired done", [i["body"] for i in inbox_after_expired["items"]])
 
+
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
 
 async def _asgi_request(
     app: Starlette,
@@ -226,6 +232,7 @@ async def _asgi_request(
     query: str = "",
     port: int = 18941,
 ) -> tuple[int, dict[str, str], bytes]:
+    headers = translate_auth_headers(headers, method, path, body, query)
     hdrs: list[tuple[bytes, bytes]] = [(b"host", f"127.0.0.1:{port}".encode("ascii"))]
     if body:
         hdrs.append((b"content-length", str(len(body)).encode("ascii")))
@@ -445,7 +452,7 @@ class TestCollabStructuredGateAsgiAndMcp(unittest.TestCase):
                             "body": "done with secret",
                             "kind": "done",
                             "thread_id": "t-sec",
-                            "structured": {**DONE, "diff": f"leaked {token}"},
+                            "structured": {**DONE, "diff": f"leaked Bearer {token}"},
                         },
                         headers=auth_hdr,
                         port=port,

@@ -26,6 +26,12 @@ from signet import server
 from signet import verify_and_compact
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_json(
     app,
     method: str,
@@ -36,6 +42,7 @@ async def _asgi_json(
     port: int = 18992,
 ) -> tuple[int, dict[str, str], dict]:
     raw_body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    headers = translate_auth_headers(headers, method, path, raw_body)
     req_headers: list[tuple[bytes, bytes]] = [(b"host", f"127.0.0.1:{port}".encode("ascii"))]
     if payload is not None:
         req_headers.append((b"content-type", b"application/json"))
@@ -390,14 +397,11 @@ class TestV092SecurityAndReliabilityAudit(unittest.TestCase):
         # #10: Worst-case initialize.instructions strictly <= 1400 chars with Power mode intact
         with tempfile.TemporaryDirectory(prefix="signet_instr_") as tmp:
             tok = "instr-" + secrets.token_hex(16)
-            store = mcp_server.OAuthStore(Path(tmp) / "oauth.db", api_token=tok)
-            routes = mcp_server.build_mcp_and_oauth_routes(
-                oauth_store=store,
+            routes = mcp_server.build_mcp_routes(
                 workspace_root=Path("D:/"),
                 public_url_configured="https://gw.example",
                 bind_port=8787,
                 trusted_proxy_hops=1,
-                api_token=tok,
                 check_auth=lambda _req: (True, None),
                 record_auth_failure=lambda _ip: None,
                 is_ip_rate_limited=lambda _ip: False,
@@ -800,14 +804,11 @@ class TestV092SecurityAndReliabilityAudit(unittest.TestCase):
 
                 # 5) Priority-preserving initialize.instructions keeps critical rules <= 1400 chars under heavy bloat
                 tok = "prio-" + secrets.token_hex(16)
-                store = mcp_server.OAuthStore(base / "oauth_prio.db", api_token=tok)
-                routes = mcp_server.build_mcp_and_oauth_routes(
-                    oauth_store=store,
+                routes = mcp_server.build_mcp_routes(
                     workspace_root=Path("D:/"),
                     public_url_configured="https://gw.example",
                     bind_port=8787,
                     trusted_proxy_hops=1,
-                    api_token=tok,
                     check_auth=lambda _req: (True, None),
                     record_auth_failure=lambda _ip: None,
                     is_ip_rate_limited=lambda _ip: False,

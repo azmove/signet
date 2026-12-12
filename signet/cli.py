@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unified CLI for Signet (`signet up`, `signet init`, `signet verify`, `signet status`, etc.).
+Unified CLI for Signet (`signet up`, `signet init`, `signet status`, etc.).
 
 Example:
   signet up --workspace /path/to/your/code --tunnel quick
@@ -15,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import signal
 import socket
@@ -63,7 +62,7 @@ def _kill_tree(proc: subprocess.Popen | None) -> None:
     if IS_WIN:
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                [cfg.resolve_system_binary("taskkill"), "/F", "/T", "/PID", str(proc.pid)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
@@ -280,23 +279,6 @@ def _is_tailscale_funnel_available() -> bool:
     return False
 
 
-def _copy_clipboard(secret: str) -> bool:
-    try:
-        if IS_WIN:
-            subprocess.run(["clip"], input=secret.encode("ascii"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5, creationflags=CREATE_NO_WINDOW)
-            return True
-        if sys.platform == "darwin" and shutil.which("pbcopy"):
-            subprocess.run(["pbcopy"], input=secret.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
-            return True
-        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
-            if shutil.which(cmd[0]):
-                subprocess.run(cmd, input=secret.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
-                return True
-    except Exception:
-        return False
-    return False
-
-
 def _is_ephemeral_url(url: str) -> bool:
     try:
         host = (urllib.parse.urlparse((url or "").strip()).hostname or "").lower()
@@ -305,9 +287,29 @@ def _is_ephemeral_url(url: str) -> bool:
     return host == "trycloudflare.com" or host.endswith(".trycloudflare.com")
 
 
-def _sync_runtime_public_url(port: int, token: str, public_url: str, *, persist: bool) -> bool:
-    """Hot-sync live tunnel URL into the running gateway without touching UI CSRF."""
-    if not token:
+_UI_CSRF_RE = re.compile(r'const\s+UI_CSRF\s*=\s*("[^"]+")')
+
+
+def _fetch_ui_csrf(port: int) -> str:
+    """Read the per-process UI CSRF token from the loopback console page."""
+    try:
+        with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/ui", timeout=3.0) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    m = _UI_CSRF_RE.search(html)
+    if not m:
+        return ""
+    try:
+        return str(json.loads(m.group(1)))
+    except Exception:
+        return ""
+
+
+def _sync_runtime_public_url(port: int, public_url: str, *, persist: bool) -> bool:
+    """Hot-sync live tunnel URL into the running gateway via loopback UI CSRF."""
+    csrf = _fetch_ui_csrf(port)
+    if not csrf:
         return False
     payload = json.dumps({"public_url": public_url, "persist": bool(persist)}).encode("utf-8")
     req = urllib.request.Request(
@@ -315,7 +317,8 @@ def _sync_runtime_public_url(port: int, token: str, public_url: str, *, persist:
         data=payload,
         method="POST",
         headers={
-            "Authorization": f"Bearer {token}",
+            "Origin": f"http://127.0.0.1:{port}",
+            "X-Signet-UI-CSRF": csrf,
             "Content-Type": "application/json",
         },
     )
@@ -328,7 +331,6 @@ def _sync_runtime_public_url(port: int, token: str, public_url: str, *, persist:
 
 def _sync_tunnel_after_start(
     port: int,
-    token: str,
     env_file: Path,
     env_map: dict[str, str],
     tunnel_mode: str,
@@ -342,14 +344,14 @@ def _sync_tunnel_after_start(
     """
     if public_url:
         is_funnel = (tunnel_mode == "funnel") and (not _is_ephemeral_url(public_url))
-        synced = _sync_runtime_public_url(port, token, public_url, persist=is_funnel)
+        synced = _sync_runtime_public_url(port, public_url, persist=is_funnel)
         if is_funnel and not synced and env_file.is_file():
             cfg.upsert_env_values(env_file, {"SIGNET_PUBLIC_URL": public_url})
         return
     if tunnel_mode == "none":
         existing_pub = env_map.get("SIGNET_PUBLIC_URL", "").strip()
         if existing_pub and _is_ephemeral_url(existing_pub):
-            _sync_runtime_public_url(port, token, "", persist=False)
+            _sync_runtime_public_url(port, "", persist=False)
 
 
 def _ensure_ripgreprc(home_dir: Path) -> None:
@@ -504,7 +506,6 @@ def _run_up(args: argparse.Namespace) -> int:
         sub_env = os.environ.copy()
         if not env_file.is_file():
             for stale_k in (
-                "SIGNET_TOKEN",
                 "SIGNET_WORKSPACE_ROOT",
                 "SIGNET_EXTRA_ROOTS",
                 "SIGNET_PUBLIC_URL",
@@ -575,12 +576,11 @@ def _run_up(args: argparse.Namespace) -> int:
                     if ov and ov.get("ok") and not ov.get("setup_required"):
                         tunnel_started = True
                         post_env = cfg.parse_env_file(env_file) if env_file.is_file() else {}
-                        setup_tok = post_env.get("SIGNET_TOKEN", "").strip()
                         t_mode = _resolve_tunnel_mode(args.tunnel)
                         pub_url, cf_proc = _start_tunnel(t_mode, port)
                         if cf_proc is not None:
                             _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
-                        _sync_tunnel_after_start(port, setup_tok, env_file, post_env, t_mode, pub_url)
+                        _sync_tunnel_after_start(port, env_file, post_env, t_mode, pub_url)
                         mcp_ep = f"{pub_url}/mcp" if pub_url else f"http://127.0.0.1:{port}/mcp"
                         print("")
                         print("=" * 64)
@@ -590,7 +590,7 @@ def _run_up(args: argparse.Namespace) -> int:
                         print(f"  Local Console  : http://127.0.0.1:{port}/ui")
                         print(f"  Workspace      : {ov.get('workspace_root', '-')}")
                         print(f"  Mode           : {str(ov.get('security_profile', 'power')).upper()} ({ov.get('mcp_tools_count', 20)} MCP tools)")
-                        print(f"  Token          : hidden in {env_file} (use 'signet pair', /ui, or 'signet token')")
+                        print("  Auth           : Tailscale identity + Ed25519 signing (allowlist in /ui)")
                         print("=" * 64)
                         if args.tunnel == "auto" and t_mode == "none" and not pub_url:
                             _print_no_tunnel_hint()
@@ -645,7 +645,6 @@ def _run_up(args: argparse.Namespace) -> int:
             _ensure_ripgreprc(home_dir)
             init_prof = req_profile or "power"
             init_vals: dict[str, str | None] = {
-                "SIGNET_TOKEN": secrets.token_hex(32),
                 "SIGNET_PORT": str(init_port),
                 "SIGNET_WORKSPACE_ROOT": str(ws),
                 "SIGNET_SECURITY_PROFILE": init_prof,
@@ -707,15 +706,6 @@ def _run_up(args: argparse.Namespace) -> int:
         sys.stderr.write(f"[ERROR] {exc}\n")
         return 2
     ws_str = env_map.get("SIGNET_WORKSPACE_ROOT", "")
-    token = env_map.get("SIGNET_TOKEN", "").strip()
-    ok_tok, tok_err = cfg.validate_gateway_token(token)
-    if not ok_tok:
-        sys.stderr.write(f"[ERROR] {tok_err}\n")
-        return 2
-
-    if args.copy_token:
-        copied = _copy_clipboard(token)
-        print("[CLIPBOARD] SIGNET_TOKEN copied to clipboard." if copied else "[WARN] Clipboard utility not available.")
 
     port_state = _probe_port_state(port)
     if port_state == "signet":
@@ -776,7 +766,7 @@ def _run_up(args: argparse.Namespace) -> int:
         public_url, cf_proc = _start_tunnel(tunnel_mode, port)
         if cf_proc is not None:
             _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
-        _sync_tunnel_after_start(port, token, env_file, env_map, tunnel_mode, public_url)
+        _sync_tunnel_after_start(port, env_file, env_map, tunnel_mode, public_url)
 
         prev_env_file = os.environ.get("SIGNET_ENV_FILE")
         prev_home = os.environ.get("SIGNET_HOME")
@@ -829,7 +819,7 @@ def _run_up(args: argparse.Namespace) -> int:
         if env_map.get("SIGNET_EXTRA_ROOTS"):
             print(f"  Extra Mounts   : {env_map['SIGNET_EXTRA_ROOTS']}")
         print(f"  Mode           : {mode_label}")
-        print(f"  Token          : hidden in {env_file} (use 'signet pair', /ui, --copy-token, or 'signet token')")
+        print("  Auth           : Tailscale identity + Ed25519 signing (allowlist in /ui)")
         print("=" * 64)
         if args.tunnel == "auto" and tunnel_mode == "none" and not public_url:
             _print_no_tunnel_hint()
@@ -851,64 +841,6 @@ def _run_up(args: argparse.Namespace) -> int:
         _cleanup_pid_file(pid_file, expected_server_pid=gw_proc.pid if gw_proc else None)
 
 
-def _run_pair(args: argparse.Namespace) -> int:
-    home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
-    env_file = home_dir / "signet.env"
-    if not env_file.is_file():
-        sys.stderr.write(f"[ERROR] Missing {env_file}. Run 'signet up' first.\n")
-        return 1
-    env_map = cfg.parse_env_file(env_file)
-    try:
-        port = _resolve_port(getattr(args, "port", 0), env_map)
-    except ValueError as exc:
-        sys.stderr.write(f"[ERROR] {exc}\n")
-        return 2
-    token = env_map.get("SIGNET_TOKEN", "").strip()
-    ok_tok, tok_err = cfg.validate_gateway_token(token)
-    if not ok_tok:
-        sys.stderr.write(f"[ERROR] {tok_err}\n")
-        return 1
-
-    url = f"http://127.0.0.1:{port}/_local/api/oauth/pairing-code"
-    req = urllib.request.Request(
-        url,
-        data=b"{}",
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with _LOOPBACK_OPENER.open(req, timeout=5.0) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:200]
-        sys.stderr.write(f"[ERROR] Pairing code request failed (HTTP {exc.code}): {body}\n")
-        return 1
-    except Exception:
-        sys.stderr.write(
-            f"[ERROR] Could not reach Signet on http://127.0.0.1:{port}. "
-            "Start it first with 'signet up'.\n"
-        )
-        return 1
-
-    if getattr(args, "json", False):
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-        return 0
-    code = data.get("code", "")
-    ttl_sec = data.get("ttl_sec", 120)
-    mcp_url = data.get("mcp_url") or f"http://127.0.0.1:{port}/mcp"
-    print("=" * 64)
-    print("  Signet One-Time OAuth Pairing Code")
-    print("-" * 64)
-    print(f"  Pairing Code   : {code}")
-    print(f"  Valid For      : {ttl_sec}s (single-use; master token stays private)")
-    print(f"  MCP Endpoint   : {mcp_url}")
-    print("=" * 64)
-    return 0
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="signet", description="Signet unified CLI")
     parser.add_argument("-V", "--version", action="version", version=f"signet {_PKG_VERSION}")
@@ -924,7 +856,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--standard", "--strict", dest="standard", action="store_true", help="Run in Standard mode (allowlisted runners only, no arbitrary shell)")
     p_up.add_argument("--read-only", action="store_true", help="Run in strict Read-Only audit mode (zero writes, zero shell)")
     p_up.add_argument("--extra-roots", default="", help="Extra named mounts, e.g. 'docs:ro=/path/to/docs;libs=/path/to/libs'")
-    p_up.add_argument("--copy-token", action="store_true", help="Copy SIGNET_TOKEN to clipboard")
     p_up.add_argument("--open", dest="open_browser", action="store_true", help="Open Local Control Center (/ui) in default browser once ready")
     p_up.add_argument("--allow-self-workspace", dest="allow_self_workspace", action="store_true", help=argparse.SUPPRESS)
     p_up.add_argument("--allow-broad-workspace", dest="allow_broad_workspace", action="store_true", help=argparse.SUPPRESS)
@@ -933,11 +864,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ui = sub.add_parser("ui", help="Open the Local Control Center (/ui) in your default browser")
     p_ui.add_argument("--home", default="", help="Control-plane home dir (default: ~/.signet)")
     p_ui.add_argument("--port", type=int, default=0, help="Override local port (default: from signet.env or 8787)")
-
-    p_pair = sub.add_parser("pair", help="Generate a 2-minute one-time OAuth pairing code (XXXX-XXXX)")
-    p_pair.add_argument("--home", default="", help="Control-plane home dir (default: ~/.signet)")
-    p_pair.add_argument("--port", type=int, default=0, help="Override local port (default: from signet.env or 8787)")
-    p_pair.add_argument("--json", action="store_true", help="Output pairing code metadata as JSON")
 
     p_doc = sub.add_parser("doctor", help="Diagnose local Signet installation, ACLs, port, tunnels, and state")
     p_doc.add_argument("--home", default="", help="Control-plane home dir (default: ~/.signet)")
@@ -950,10 +876,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_svc.add_argument("--task-name", default=svc.DEFAULT_TASK_NAME, help=f"Service / task name (default: {svc.DEFAULT_TASK_NAME})")
     p_svc.add_argument("--dry-run", action="store_true", help="Preview changes without modifying OS services")
 
-    p_tok = sub.add_parser("token", help="Copy SIGNET_TOKEN to clipboard without printing it")
-    p_tok.add_argument("--home", default="", help="Control-plane home dir (default: ~/.signet)")
-
-    for passthrough in ("init", "verify", "status", "stop", "restart", "rotate-token"):
+    for passthrough in ("init", "status", "stop", "restart"):
         p_pt = sub.add_parser(passthrough, help=f"Delegate to Signet {passthrough}", add_help=False)
         p_pt.add_argument("rest", nargs=argparse.REMAINDER)
     return parser
@@ -963,7 +886,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    passthrough_cmds = ("init", "verify", "status", "stop", "restart", "rotate-token")
+    passthrough_cmds = ("init", "status", "stop", "restart")
     if raw_argv and raw_argv[0] in passthrough_cmds:
         cmd, rest = raw_argv[0], raw_argv[1:]
         if cmd == "init":
@@ -972,14 +895,6 @@ def main(argv: list[str] | None = None) -> None:
                 sys.exit(
                     "[ERROR] init.py is only available from a Signet source checkout. "
                     "Use 'signet up --workspace <path>' to initialize and 'signet service install' to register a background service."
-                )
-            sys.exit(subprocess.call([sys.executable, str(script), *rest]))
-        if cmd == "verify":
-            script = REPO_ROOT / "verify.py"
-            if not script.is_file():
-                sys.exit(
-                    "[ERROR] verify.py is only available from a Signet source checkout. "
-                    "Run 'signet doctor' (or 'signet doctor --live') to diagnose your installation."
                 )
             sys.exit(subprocess.call([sys.executable, str(script), *rest]))
         ctl = SIGNET_DIR / "ctl.py"
@@ -1001,8 +916,6 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Opening {url}")
         webbrowser.open(url)
         sys.exit(0)
-    if args.cmd == "pair":
-        sys.exit(_run_pair(args))
     if args.cmd == "doctor":
         home_arg = Path(args.home).expanduser().resolve() if args.home else None
         sys.exit(doctor.run_doctor(home_arg, live=args.live, as_json=args.json))
@@ -1016,25 +929,6 @@ def main(argv: list[str] | None = None) -> None:
                 dry_run=args.dry_run,
             )
         )
-    if args.cmd == "token":
-        home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
-        env_file = home_dir / "signet.env"
-        if not env_file.is_file():
-            sys.exit(f"[ERROR] Missing {env_file}. Run 'signet up' first.")
-        env_map = cfg.parse_env_file(env_file)
-        tok = env_map.get("SIGNET_TOKEN", "").strip()
-        ok_tok, tok_err = cfg.validate_gateway_token(tok)
-        if not ok_tok:
-            sys.exit(f"[ERROR] {tok_err}")
-        if _copy_clipboard(tok):
-            print("[CLIPBOARD] SIGNET_TOKEN copied to clipboard (secret hidden).")
-            sys.exit(0)
-        port = cfg.get_bind_port(home_dir)
-        sys.exit(
-            f"[ERROR] Clipboard utility not available. Open http://127.0.0.1:{port}/ui, "
-            f"use 'signet pair', or read {env_file} privately."
-        )
-
     parser.print_help()
     sys.exit(0)
 

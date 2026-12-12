@@ -1,4 +1,4 @@
-"""Per-app MCPServerRuntime container and MCP + OAuth Starlette route builder."""
+"""Per-app MCPServerRuntime container and MCP Starlette route builder."""
 
 from __future__ import annotations
 
@@ -13,13 +13,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from ..oauth_server import (
-    RESERVED_ALIASES,
-    OAuthStore,
-    _preflight_handler,
-    build_oauth_routes,
-)
-from .schemas import list_effective_tool_names, normalize_disabled_toolsets
+from ..ts_identity import RESERVED_ALIASES
+from .schemas import normalize_disabled_toolsets
 from .transport import (
     MAX_ISSUED_SESSIONS,
     MAX_SESSION_CLIENT_NAMES,
@@ -27,7 +22,8 @@ from .transport import (
     _SAFE_CLIENT_HDR_RE,
     _SAFE_SESSION_ID_RE,
     _SERVER_ISSUED_SESSION_ID_RE,
-    extract_token_fp,
+    _preflight_handler,
+    extract_caller_fp,
     handle_mcp_delete as _handle_mcp_delete,
     handle_mcp_get as _handle_mcp_get,
     handle_mcp_post as _handle_mcp_post,
@@ -40,12 +36,10 @@ class MCPServerRuntime:
     def __init__(
         self,
         *,
-        oauth_store: OAuthStore,
         workspace_root: Path,
         public_url_configured: str,
         bind_port: int,
         trusted_proxy_hops: int,
-        api_token: str | Callable[[], str],
         check_auth: Callable[[Request], tuple[bool, JSONResponse | None]],
         check_auth_async: Callable[[Request], Awaitable[tuple[bool, JSONResponse | None]]] | None = None,
         record_auth_failure: Callable[[str], None],
@@ -64,13 +58,11 @@ class MCPServerRuntime:
         notification_hub: MCPNotificationHub | None = None,
         on_tool_result: Callable[..., None] | None = None,
     ) -> None:
-        self.oauth_store = oauth_store
         self.notify_hub = notification_hub or MCPNotificationHub()
         self.workspace_root = workspace_root
         self.public_url_configured = public_url_configured
         self.bind_port = bind_port
         self.trusted_proxy_hops = trusted_proxy_hops
-        self.api_token = api_token
         self.check_auth = check_auth
         self.check_auth_async = check_auth_async
         self.record_auth_failure = record_auth_failure
@@ -106,7 +98,7 @@ class MCPServerRuntime:
             self._tools_list_cache.clear()
         return self.notify_hub.notify_tools_changed()
 
-    def on_oauth_revoke(self) -> None:
+    def close_all_sessions(self) -> None:
         self.notify_hub.close_all()
         with self._issued_sessions_lock:
             self._issued_sessions.clear()
@@ -120,12 +112,9 @@ class MCPServerRuntime:
                 setter(self.on_hub_tools_changed)
             elif hasattr(self.mcp_hub, "on_tools_changed"):
                 try:
-                    setattr(self.mcp_hub, "on_tools_changed", self.on_hub_tools_changed)
+                    self.mcp_hub.on_tools_changed = self.on_hub_tools_changed
                 except Exception:
                     pass
-        add_revoke_cb = getattr(self.oauth_store, "add_on_revoke_callback", None)
-        if callable(add_revoke_cb):
-            add_revoke_cb(self.on_oauth_revoke)
 
     def remember_issued_session(self, session_id: str) -> None:
         if not session_id or not _SERVER_ISSUED_SESSION_ID_RE.match(session_id):
@@ -146,7 +135,7 @@ class MCPServerRuntime:
         raw_sid = (request.headers.get("mcp-session-id") or "").strip()
         if not raw_sid or not _SAFE_SESSION_ID_RE.match(raw_sid):
             return
-        tfp = extract_token_fp(request)
+        tfp = extract_caller_fp(request)
         if not tfp:
             return
         key = (tfp, raw_sid)
@@ -166,7 +155,7 @@ class MCPServerRuntime:
         raw_cname = str(cinfo.get("name") or "").strip()
         if not raw_cname or not _SAFE_CLIENT_HDR_RE.match(raw_cname) or raw_cname.lower() in RESERVED_ALIASES:
             return
-        tfp = extract_token_fp(request)
+        tfp = extract_caller_fp(request)
         if not tfp:
             return
         key = (tfp, session_id)
@@ -179,7 +168,7 @@ class MCPServerRuntime:
     def forget_session_client_name(self, request: Request, session_id: str) -> None:
         if not session_id:
             return
-        tfp = extract_token_fp(request)
+        tfp = extract_caller_fp(request)
         if not tfp:
             return
         with self._session_clients_lock:
@@ -273,14 +262,12 @@ class MCPServerRuntime:
         return int(gen_fn()) if callable(gen_fn) else None
 
 
-def build_mcp_and_oauth_routes(
+def build_mcp_routes(
     *,
-    oauth_store: OAuthStore,
     workspace_root: Path,
     public_url_configured: str,
     bind_port: int,
     trusted_proxy_hops: int,
-    api_token: str | Callable[[], str],
     check_auth: Callable[[Request], tuple[bool, JSONResponse | None]],
     check_auth_async: Callable[[Request], Awaitable[tuple[bool, JSONResponse | None]]] | None = None,
     record_auth_failure: Callable[[str], None],
@@ -298,16 +285,17 @@ def build_mcp_and_oauth_routes(
     shutdown_event: asyncio.Event | None = None,
     notification_hub: MCPNotificationHub | None = None,
     on_tool_result: Callable[..., None] | None = None,
-    oauth_enabled: bool = True,
 ) -> list[Route]:
-    """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP & SSE."""
+    """Build Starlette routes for MCP Streamable HTTP & SSE (/mcp only).
+
+    Authentication is Tailscale-identity request signing, enforced by the
+    injected check_auth callables; there are no OAuth/metadata routes.
+    """
     rt = MCPServerRuntime(
-        oauth_store=oauth_store,
         workspace_root=workspace_root,
         public_url_configured=public_url_configured,
         bind_port=bind_port,
         trusted_proxy_hops=trusted_proxy_hops,
-        api_token=api_token,
         check_auth=check_auth,
         check_auth_async=check_auth_async,
         record_auth_failure=record_auth_failure,
@@ -337,38 +325,9 @@ def build_mcp_and_oauth_routes(
     async def handle_mcp_delete(request: Request) -> Response:
         return await _handle_mcp_delete(rt, request)
 
-    oauth_routes = build_oauth_routes(
-        oauth_store=oauth_store,
-        workspace_root=workspace_root,
-        public_url_configured=public_url_configured,
-        bind_port=bind_port,
-        trusted_proxy_hops=trusted_proxy_hops,
-        api_token=api_token,
-        record_auth_failure=record_auth_failure,
-        is_ip_rate_limited=is_ip_rate_limited,
-        client_ip=client_ip,
-        audit_event=audit_event,
-        allow_shell=allow_shell,
-        read_only=read_only,
-        get_runtime_state=rt.capability_state,
-        tool_count_fn=lambda sh, ro, desk: len(
-            list_effective_tool_names(
-                allow_shell=sh,
-                read_only=ro,
-                allow_desktop_handoff=desk,
-                builtin_memory=bool(rt.capability_state().get("builtin_memory_enabled", True)),
-                disabled_toolsets=tuple(rt.capability_state().get("disabled_toolsets") or ()),
-            )
-        ),
-    )
-    if not oauth_enabled:
-        # Fork (tailscale-identity): OAuth routes are off by default;
-        # the MCP routes are unaffected.
-        oauth_routes = []
-    mcp_routes = [
+    return [
         Route("/mcp", handle_mcp_post, methods=["POST"]),
         Route("/mcp", handle_mcp_get, methods=["GET", "HEAD"]),
         Route("/mcp", handle_mcp_delete, methods=["DELETE"]),
         Route("/mcp", _preflight_handler("POST, GET, HEAD, DELETE, OPTIONS"), methods=["OPTIONS"]),
     ]
-    return [*oauth_routes, *mcp_routes]

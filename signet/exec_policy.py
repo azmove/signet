@@ -2065,7 +2065,7 @@ def _kill_proc_tree(pid: int) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                [cfg.resolve_system_binary("taskkill"), "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
                 timeout=5,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -2164,7 +2164,7 @@ def _run_sync_proc(
         with buf_lock:
             partial_out = bytes(out_buf)
             partial_err = bytes(err_buf)
-        raise subprocess.TimeoutExpired(argv, timeout_sec, output=partial_out, stderr=partial_err)
+        raise subprocess.TimeoutExpired(argv, timeout_sec, output=partial_out, stderr=partial_err) from None
 
 
 def _decode_bytes(b: bytes) -> str:

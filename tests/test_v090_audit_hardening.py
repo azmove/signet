@@ -16,6 +16,12 @@ from signet import code_tools, exec_policy, mcp_hub, mcp_server, runtime_extras,
 from signet.verify_and_compact import compact_command_output
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_json(
     app: Any,
     method: str,
@@ -27,6 +33,7 @@ async def _asgi_json(
     port: int = 18991,
 ) -> tuple[int, dict[str, Any]]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
+    headers = translate_auth_headers(headers, method, path, body, query)
     hdrs: list[tuple[bytes, bytes]] = [(b"host", f"127.0.0.1:{port}".encode("ascii"))]
     if payload is not None:
         hdrs.append((b"content-type", b"application/json"))

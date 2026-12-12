@@ -2,8 +2,8 @@
 """
 One-Command Setup Wizard for Signet (init.py)
 
-Generates an isolated control plane outside your workspace, a 64-hex Bearer token
-with tight file permissions, optional native Windows `rg.exe` 64 KiB guard shim,
+Generates an isolated control plane outside your workspace with tight file
+permissions, optional native Windows `rg.exe` 64 KiB guard shim,
 SQLite session store, systemd/launchd service templates, and a copy-pasteable
 `local-architect` Gemini Skill.
 
@@ -20,7 +20,6 @@ import locale
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import subprocess
 import sys
@@ -52,20 +51,6 @@ PLACEHOLDER_TOKENS = (
     "DUMMY",
     "TEST_TOKEN",
 )
-
-
-def _is_strong_token(tok: str) -> bool:
-    t = (tok or "").strip()
-    if len(t) < 32:
-        return False
-    if any(ch in t for ch in ("\r", "\n", "\x00", " ", "\t")):
-        return False
-    up = t.upper()
-    if any(p in up for p in PLACEHOLDER_TOKENS):
-        return False
-    if len(set(t)) < 12:
-        return False
-    return True
 
 
 def _reject_control_chars(label: str, val: str) -> str:
@@ -182,69 +167,6 @@ def _install_windows_task(home_dir: Path, task_name: str) -> tuple[bool, str]:
     return svc.install_windows_task(home_dir, task_name)
 
 
-def _copy_to_clipboard(secret: str) -> bool:
-    try:
-        if IS_WIN:
-            try:
-                raw = secret.encode("ascii")
-            except UnicodeEncodeError:
-                raw = secret.encode("utf-16")
-            subprocess.run(
-                ["clip"],
-                input=raw,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                timeout=5,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            return True
-        if sys.platform == "darwin" and shutil.which("pbcopy"):
-            subprocess.run(
-                ["pbcopy"],
-                input=secret.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                timeout=5,
-            )
-            return True
-        if shutil.which("wl-copy"):
-            subprocess.run(
-                ["wl-copy"],
-                input=secret.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                timeout=5,
-            )
-            return True
-        if shutil.which("xclip"):
-            # Redirect stdout/stderr to DEVNULL so xclip's background selection daemon never hangs parent pipes.
-            subprocess.run(
-                ["xclip", "-selection", "clipboard"],
-                input=secret.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                timeout=5,
-            )
-            return True
-        if shutil.which("xsel"):
-            subprocess.run(
-                ["xsel", "--clipboard", "--input"],
-                input=secret.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                timeout=5,
-            )
-            return True
-    except Exception:
-        pass
-    return False
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Initialize Signet")
     parser.add_argument("--non-interactive", action="store_true", help="Run without prompts")
@@ -259,11 +181,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--port", type=int, default=8787, help="Loopback bind port (default: 8787)")
     parser.add_argument("--lsm-url", default="", help="Optional Track-2 local-shell-mcp URL (renders lsm-config.yaml + cloudflared.yml)")
-    parser.add_argument("--rotate-token", action="store_true", help="Force generating a new 64-hex Bearer token")
     parser.add_argument("--skip-shim", action="store_true", help="Skip compiling native Windows rg.exe shim")
     parser.add_argument("--install-service", action="store_true", help="Register Windows Scheduled Task (or show Unix service install commands)")
     parser.add_argument("--task-name", default="Signet", help="Windows Scheduled Task name")
-    parser.add_argument("--copy-token", action="store_true", help="Copy SIGNET_TOKEN directly to clipboard")
     parser.add_argument("--allow-self-workspace", action="store_true", help="Allow pointing --workspace at Signet itself")
     args = parser.parse_args(argv)
 
@@ -357,15 +277,8 @@ def main(argv: list[str] | None = None) -> None:
         acl_warnings.append(f"home_dir: {dir_acl_err}")
 
     env_file = home_dir / "signet.env"
-    existing = cfg.parse_env_file(env_file)
-    token = existing.get("SIGNET_TOKEN", "").strip()
-    token_created = False
-    if args.rotate_token or not _is_strong_token(token):
-        token = secrets.token_hex(32)
-        token_created = True
 
     managed_env = {
-        "SIGNET_TOKEN": token,
         "SIGNET_PORT": str(port),
         "SIGNET_WORKSPACE_ROOT": str(workspace_root),
         "SIGNET_PUBLIC_URL": funnel_url,
@@ -433,8 +346,6 @@ def main(argv: list[str] | None = None) -> None:
         "env_file": str(env_file),
         "acl_hardened": len(acl_warnings) == 0,
         "acl_warnings": acl_warnings,
-        "token_status": "generated_64hex" if token_created else "preserved_existing",
-        "token_copied_to_clipboard": _copy_to_clipboard(token) if args.copy_token else False,
         "workspace_root": str(workspace_root),
         "public_url": funnel_url,
         "mcp_url": mcp_endpoint,
@@ -454,13 +365,13 @@ def main(argv: list[str] | None = None) -> None:
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print("\nNext steps:")
-    print(f"  1. Verify locally  : python {REPO_ROOT / 'verify.py'} --home \"{home_dir}\" --spawn-temp")
+    print(f"  1. Verify locally  : signet doctor --home \"{home_dir}\"")
     print(f"  2. Start gateway   : python {SIGNET_DIR / 'ctl.py'} run --home \"{home_dir}\"")
     print("  3. Expose HTTPS (pick one):")
     print(f"     - Quick trial (no account needed) : {quick_trial_cmd}")
     print(f"     - Permanent HTTPS (recommended)   : {permanent_funnel_cmd}")
     print(f"  4. Connect Custom MCP (recommended)  : {mcp_endpoint}")
-    print("     (Supports OAuth 2.1 PKCE consent in Gemini/Claude Web AND static Bearer header in Cursor/Claude Code/Antigravity)")
+    print("     (Tailscale identity + Ed25519 signing only: add each client node to the allowlist in /ui)")
     print(f"  5. Or Gemini Task Skill (HTTP REST)  : {generated['gemini_skill']}")
 
 

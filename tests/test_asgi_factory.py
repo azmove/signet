@@ -28,6 +28,12 @@ _UI_CSRF_RE = re.compile(r'const\s+UI_CSRF\s*=\s*("[^"]+")')
 _HIDDEN_CSRF_RE = re.compile(r'name="csrf"\s+value="([^"]+)"')
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_request(
     app: Starlette,
     method: str,
@@ -40,6 +46,7 @@ async def _asgi_request(
     port: int = 18787,
 ) -> tuple[int, dict[str, str], bytes]:
     """Minimal direct ASGI 3.0 HTTP caller (zero httpx/network overhead)."""
+    headers = translate_auth_headers(headers, method, path, body, query)
     hdrs: list[tuple[bytes, bytes]] = [(b"host", f"127.0.0.1:{port}".encode("ascii"))]
     if body:
         hdrs.append((b"content-length", str(len(body)).encode("ascii")))
@@ -210,7 +217,6 @@ class TestAsgiFactory(unittest.TestCase):
                 ")\n"
                 "assert ghost.is_dir()\n"
                 "assert (ghost / 'state' / 'task_jobs.db').is_file()\n"
-                "assert (ghost / 'state' / 'oauth.db').is_file()\n"
                 "app.state.ctx.close_loggers()\n"
                 "print('SUB1_OK')\n"
             )
@@ -240,7 +246,6 @@ class TestAsgiFactory(unittest.TestCase):
                 "default_app = server.app\n"
                 "assert default_app is server._DEFAULT_APP\n"
                 "assert (home / 'state' / 'task_jobs.db').is_file()\n"
-                "assert (home / 'state' / 'oauth.db').is_file()\n"
                 "default_app.state.ctx.close_loggers()\n"
                 "print('SUB2_OK')\n"
             )
@@ -255,7 +260,7 @@ class TestAsgiFactory(unittest.TestCase):
             self.assertEqual(p2.returncode, 0, msg=f"Subprocess 2 failed:\nSTDOUT: {p2.stdout}\nSTDERR: {p2.stderr}")
             self.assertIn("SUB2_OK", p2.stdout)
 
-    def test_multi_instance_isolation_auth_ui_oauth_and_mcp(self) -> None:
+    def test_multi_instance_isolation_auth_ui_and_mcp(self) -> None:
         port = 18787
         origin_hdr = f"http://127.0.0.1:{port}"
 
@@ -278,7 +283,7 @@ class TestAsgiFactory(unittest.TestCase):
                     auth1 = {"Authorization": f"Bearer {tok1}"}
                     auth2 = {"Authorization": f"Bearer {tok2}"}
 
-                    # 1. Cross-token Bearer auth rejected (401) while own tokens succeed (200)
+                    # 1. Signed requests succeed on both instances; raw bearer is rejected
                     st, _, d1 = await _asgi_json(app1, "GET", "/health", headers=auth1, port=port)
                     self.assertEqual(st, 200)
                     self.assertTrue(d1["ok"])
@@ -286,13 +291,12 @@ class TestAsgiFactory(unittest.TestCase):
                     self.assertEqual(st, 200)
                     self.assertTrue(d2["ok"])
 
-                    st, _, _ = await _asgi_json(app1, "GET", "/health", headers=auth2, port=port)
+                    raw_bearer = {"Authorization": f"Bearer {tok1}", "X-Test-Raw-Auth": "1"}
+                    st, _, _ = await _asgi_json(app1, "GET", "/v1/spec", headers=raw_bearer, port=port)
                     self.assertEqual(st, 401)
-                    st, _, _ = await _asgi_json(app2, "GET", "/health", headers=auth1, port=port)
+                    st, _, _ = await _asgi_json(app2, "GET", "/v1/spec", headers=raw_bearer, port=port)
                     self.assertEqual(st, 401)
-                    st, _, _ = await _asgi_json(app1, "GET", "/v1/spec", headers=auth2, port=port)
-                    self.assertEqual(st, 401)
-                    st, _, _ = await _asgi_json(app2, "GET", "/v1/spec", headers=auth1, port=port)
+                    st, _, _ = await _asgi_json(app1, "GET", "/v1/spec", headers={}, port=port)
                     self.assertEqual(st, 401)
 
                     # 2. Isolated per-app /ui CSRF tokens & proxy-header 404 defense
@@ -310,7 +314,7 @@ class TestAsgiFactory(unittest.TestCase):
                     st, _, _ = await _asgi_json(
                         app2,
                         "POST",
-                        "/_local/api/token",
+                        "/_local/api/pause",
                         {},
                         headers={"Origin": origin_hdr, "X-Signet-UI-CSRF": csrf1},
                         port=port,
@@ -319,7 +323,7 @@ class TestAsgiFactory(unittest.TestCase):
                     st, _, _ = await _asgi_json(
                         app1,
                         "POST",
-                        "/_local/api/token",
+                        "/_local/api/pause",
                         {},
                         headers={"Origin": origin_hdr, "X-Signet-UI-CSRF": csrf2},
                         port=port,
@@ -328,23 +332,23 @@ class TestAsgiFactory(unittest.TestCase):
                     st, _, res_t1 = await _asgi_json(
                         app1,
                         "POST",
-                        "/_local/api/token",
-                        {},
+                        "/_local/api/pause",
+                        {"paused": False},
                         headers={"Origin": origin_hdr, "X-Signet-UI-CSRF": csrf1},
                         port=port,
                     )
                     self.assertEqual(st, 200)
-                    self.assertEqual(res_t1["token"], tok1)
+                    self.assertFalse(res_t1["writes_paused"])
                     st, _, res_t2 = await _asgi_json(
                         app2,
                         "POST",
-                        "/_local/api/token",
-                        {},
+                        "/_local/api/pause",
+                        {"paused": False},
                         headers={"Origin": origin_hdr, "X-Signet-UI-CSRF": csrf2},
                         port=port,
                     )
                     self.assertEqual(st, 200)
-                    self.assertEqual(res_t2["token"], tok2)
+                    self.assertFalse(res_t2["writes_paused"])
 
                     # Proxy headers force 404 on /ui for both instances
                     for proxy_hdr in (
@@ -356,144 +360,30 @@ class TestAsgiFactory(unittest.TestCase):
                         self.assertEqual(st1, 404, f"app1 /ui leaked with {proxy_hdr}")
                         self.assertEqual(st2, 404, f"app2 /ui leaked with {proxy_hdr}")
 
-                    # 3. Isolated OAuth pairing code generation + single-use atomic consumption
-                    st, _, p1_res = await _asgi_json(
-                        app1,
-                        "POST",
-                        "/_local/api/oauth/pairing-code",
-                        {},
-                        headers={"Origin": origin_hdr, "X-Signet-UI-CSRF": csrf1},
-                        port=port,
-                    )
-                    self.assertEqual(st, 200)
-                    st, _, p2_res = await _asgi_json(
-                        app2,
-                        "POST",
-                        "/_local/api/oauth/pairing-code",
-                        {},
-                        headers={"Origin": origin_hdr, "X-Signet-UI-CSRF": csrf2},
-                        port=port,
-                    )
-                    self.assertEqual(st, 200)
-                    pair1 = p1_res["code"]
-                    pair2 = p2_res["code"]
-                    self.assertNotEqual(pair1, pair2)
-
-                    cb_uri = "https://client.example/oauth/callback"
-                    st, _, reg = await _asgi_json(
-                        app1,
-                        "POST",
-                        "/oauth/register",
-                        {"client_name": "AsgiTestClient", "redirect_uris": [cb_uri]},
-                        port=port,
-                    )
-                    self.assertEqual(st, 201)
-                    cid = reg["client_id"]
-                    verifier, challenge = _pkce_pair()
-                    auth_params = {
-                        "response_type": "code",
-                        "client_id": cid,
-                        "redirect_uri": cb_uri,
-                        "code_challenge": challenge,
-                        "code_challenge_method": "S256",
-                        "state": "st_iso_1",
-                        "scope": "mcp:tools",
-                    }
-
-                    async def _fetch_consent_csrf() -> str:
-                        gst, _, graw = await _asgi_request(
-                            app1, "GET", "/oauth/authorize", query=urlencode(auth_params), port=port
+                    # 3. OAuth/pairing surface is gone on both instances
+                    for app_x, csrf_x in ((app1, csrf1), (app2, csrf2)):
+                        st, _, _ = await _asgi_request(
+                            app_x,
+                            "POST",
+                            "/_local/api/oauth/pairing-code",
+                            body=b"{}",
+                            headers={"Origin": origin_hdr, "X-Signet-UI-CSRF": csrf_x, "Content-Type": "application/json"},
+                            port=port,
                         )
-                        self.assertEqual(gst, 200)
-                        m = _HIDDEN_CSRF_RE.search(graw.decode("utf-8"))
-                        self.assertIsNotNone(m)
-                        assert m is not None
-                        return m.group(1)
-
-                    # Cross-instance pairing code (app2's pair2 submitted to app1) rejected -> 401
-                    oauth_csrf = await _fetch_consent_csrf()
-                    form_cross = urlencode({**auth_params, "csrf": oauth_csrf, "gateway_token": pair2}).encode("utf-8")
-                    st, _, _ = await _asgi_request(
-                        app1,
-                        "POST",
-                        "/oauth/authorize",
-                        body=form_cross,
-                        headers={"Content-Type": "application/x-www-form-urlencoded"},
-                        port=port,
-                    )
-                    self.assertEqual(st, 401)
-
-                    # First use of app1's pair1 succeeds -> 302 with auth code
-                    oauth_csrf = await _fetch_consent_csrf()
-                    form_ok = urlencode({**auth_params, "csrf": oauth_csrf, "gateway_token": pair1}).encode("utf-8")
-                    st, hdrs, _ = await _asgi_request(
-                        app1,
-                        "POST",
-                        "/oauth/authorize",
-                        body=form_ok,
-                        headers={"Content-Type": "application/x-www-form-urlencoded"},
-                        port=port,
-                    )
-                    self.assertEqual(st, 302)
-                    loc = hdrs.get("location", "")
-                    auth_code = parse_qs(urlparse(loc).query).get("code", [""])[0]
-                    self.assertTrue(auth_code, f"Missing auth code in redirect: {loc}")
-
-                    # Exchange code -> OAuth access_token works on app1, rejected on app2
-                    tok_form = urlencode(
-                        {
-                            "grant_type": "authorization_code",
-                            "code": auth_code,
-                            "client_id": cid,
-                            "redirect_uri": cb_uri,
-                            "code_verifier": verifier,
-                        }
-                    ).encode("utf-8")
-                    st, _, raw_tok = await _asgi_request(
-                        app1,
-                        "POST",
-                        "/oauth/token",
-                        body=tok_form,
-                        headers={"Content-Type": "application/x-www-form-urlencoded"},
-                        port=port,
-                    )
-                    self.assertEqual(st, 200)
-                    oauth_access = json.loads(raw_tok.decode("utf-8"))["access_token"]
-                    st, _, _ = await _asgi_json(
-                        app1,
-                        "POST",
-                        "/mcp",
-                        {"jsonrpc": "2.0", "id": 100, "method": "ping"},
-                        headers={"Authorization": f"Bearer {oauth_access}"},
-                        port=port,
-                    )
-                    self.assertEqual(st, 200)
-                    st, _, _ = await _asgi_json(
-                        app2,
-                        "POST",
-                        "/mcp",
-                        {"jsonrpc": "2.0", "id": 101, "method": "ping"},
-                        headers={"Authorization": f"Bearer {oauth_access}"},
-                        port=port,
-                    )
-                    self.assertEqual(st, 401)
-
-                    # Second use of app1's pair1 fails -> 401 (single-use atomic consumption)
-                    oauth_csrf = await _fetch_consent_csrf()
-                    form_replay = urlencode({**auth_params, "csrf": oauth_csrf, "gateway_token": pair1}).encode("utf-8")
-                    st, _, _ = await _asgi_request(
-                        app1,
-                        "POST",
-                        "/oauth/authorize",
-                        body=form_replay,
-                        headers={"Content-Type": "application/x-www-form-urlencoded"},
-                        port=port,
-                    )
-                    self.assertEqual(st, 401)
-
-                    # app2's pair2 remained unconsumed by app1 failure and is single-use on app2
-                    self.assertTrue(app2.state.ctx.oauth_store.consume_pairing_code(pair2))
-                    self.assertFalse(app2.state.ctx.oauth_store.consume_pairing_code(pair2))
+                        self.assertEqual(st, 404)
+                        st, _, _ = await _asgi_request(
+                            app_x,
+                            "POST",
+                            "/oauth/register",
+                            body=b"{}",
+                            headers={"Content-Type": "application/json"},
+                            port=port,
+                        )
+                        self.assertEqual(st, 404)
+                        st, _, _ = await _asgi_request(app_x, "GET", "/oauth/authorize", port=port)
+                        self.assertEqual(st, 404)
+                        st, _, _ = await _asgi_request(app_x, "GET", "/.well-known/oauth-protected-resource", port=port)
+                        self.assertEqual(st, 404)
 
                     # 4. Isolated /mcp initialize + tools/list (power 24 vs readonly 15)
                     init_req = {

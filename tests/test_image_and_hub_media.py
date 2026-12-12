@@ -74,6 +74,12 @@ def _make_webp_vp8x(width: int, height: int) -> bytes:
     return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_post_json(
     app: Starlette,
     path: str,
@@ -82,6 +88,7 @@ async def _asgi_post_json(
     port: int = 18787,
 ) -> tuple[int, dict[str, str], bytes]:
     body = json.dumps(payload).encode("utf-8")
+    headers = translate_auth_headers(headers, "POST", path, body)
     raw_headers = [
         (b"host", f"127.0.0.1:{port}".encode("ascii")),
         (b"content-type", b"application/json"),
@@ -668,6 +675,7 @@ async def _asgi_post_json_or_get(
     path: str,
     headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
+    headers = translate_auth_headers(headers, method, path)
     raw_headers = [(b"host", b"127.0.0.1:18787")]
     for k, v in (headers or {}).items():
         raw_headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))

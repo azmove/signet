@@ -2,7 +2,7 @@
 
 Signet：Mac Studio 上的内网 MCP 网关，只通过 Tailscale 内网提供服务，不开公网入口。
 
-独立项目：自己的仓库、名字、版本和鉴权体系，运行和构建都不依赖任何上游。鉴权是 **Tailscale 身份 + Ed25519 请求签名**，不走 OAuth 配对码，也没有长期 Bearer token。
+独立项目：自己的仓库、名字、版本和鉴权体系，运行和构建都不依赖任何上游。鉴权只有一条路：**Tailscale 身份 + Ed25519 请求签名**，没有配对码，也没有长期 token。
 
 - 网关：`https://mac-studio.example.ts.net/mcp`
 - 工作区：`~/muse`，Power 模式
@@ -36,13 +36,7 @@ uv tool install --force --reinstall .
 
 ## 配置
 
-网关配置在 `~/.signet/signet.env`（不在仓库里）。鉴权开关：
-
-```bash
-SIGNET_IDENTITY_AUTH=1        # Tailscale 身份 + 签名鉴权（默认开）
-SIGNET_OAUTH_ENABLED=0        # 已关闭，见下
-SIGNET_MASTER_TOKEN_ENABLED=0 # 已关闭，见下
-```
+网关配置在 `~/.signet/signet.env`（不在仓库里）。鉴权没有开关，签名是唯一通道；旧版本遗留在 env 里的鉴权相关条目会被忽略。
 
 白名单在 `~/.signet/allowlist.json`（0600，不在仓库里；格式示例见 `allowlist.json.example`），也可以在控制台 UI 里增删节点：
 
@@ -51,10 +45,6 @@ SIGNET_MASTER_TOKEN_ENABLED=0 # 已关闭，见下
 ```
 
 改白名单不用重启，网关按文件 mtime 自动重载。
-
-### 过渡配置（已关闭）
-
-2026-12-12 切流当天短暂开过 OAuth + master token 兜底，之后已关闭（两个开关均为 `0`），现在只有签名一条路。开关保留在代码里仅作紧急回退，平时不要打开。
 
 ## 加一台机器
 
@@ -79,7 +69,7 @@ python3 scripts/signet-sign.py pubkey <私钥文件>   # 查看已有私钥的�
 - `tests/` — 测试（`tests/test_ts_identity.py` 是身份鉴权的）
 - `docs/Muse连接本地目录.md` — 连接、启动、排错完整说明
 - `docs/mcp-features.md` — 24 个工具的功能列表与权限说明
-- `templates/`、`native/`、`init.py`、`verify.py`、`AGENTS.md`、`CHANGELOG.md`、`SECURITY.md` — 项目文件
+- `templates/`、`native/`、`init.py`、`AGENTS.md`、`CHANGELOG.md`、`SECURITY.md` — 项目文件
 
 ## 回滚
 
@@ -98,9 +88,9 @@ signet restart
 
 - 仅内网：Funnel 已关（`tailscale funnel off`），`tailscale serve` 只对同一 tailnet 开放；公网连不上。
 - 不要用 `--tunnel funnel`，也不要用默认 `--tunnel auto`（Funnel 失效时 auto 可能悄悄改走公网 Cloudflare 隧道）。
-- 防重放与 query：已验证签名缓存至时间戳窗口结束，相同签名重发拒绝；签名覆盖路径和 query string，但不覆盖 `Mcp-Session-Id` 等其他请求头，这是已接受的缺口（鉴权结论不依赖这些头）。
-- 节点私钥泄露 = 那台机器的全部权限，和以前 master token 泄露等价。缓解靠 tailnet 本身：设备丢了就从 tailnet 踢掉、从白名单删行，两边同时失效。私钥只放本机 0600，不进仓库、不进聊天。只给需要的机器加白名单，发现异常立即删行。
-- whois 挂了会全拒（fail-closed 是故意的）。tailscaled 是 Mac 常驻服务，挂的概率低；真挂了先恢复 Tailscale。OAuth / master token 已关闭，没有兜底通道。
+- 防重放与 query：已验证签名缓存至时间戳窗口结束，相同签名重发拒绝；重放缓存满时拒绝新请求（503）而不是淘汰仍有效的签名。签名覆盖路径和 query string，但不覆盖 `Mcp-Session-Id` 等其他请求头，这是已接受的缺口（鉴权结论不依赖这些头）。
+- 节点私钥泄露 = 那台机器的全部权限。缓解靠 tailnet 本身：设备丢了就从 tailnet 踢掉、从白名单删行，两边同时失效。私钥只放本机 0600，不进仓库、不进聊天。只给需要的机器加白名单，发现异常立即删行。
+- whois 挂了会全拒（fail-closed 是故意的）。tailscaled 是 Mac 常驻服务，挂的概率低；真挂了先恢复 Tailscale。没有兜底通道，恢复入口只有本机控制台和 SSH 改配置。
 - Power 模式不是沙箱：文件工具限制在工作区内，但 shell 以本机用户身份运行，能读写整个 home 目录、执行任意命令、访问内网，等于本机账号的完整权限（不是 root，sudo 仍需密码）。不需要 shell 时改 Standard 或 Read-only。
 - 2026-12-10 对源头代码做过安全审计：未发现后门、硬编码凭证或偷传数据。审计中提到的 `git -c` 配置注入经同日实测已证伪（Apple Git 2.54.0 下，子命令后的 `-c` 是子命令选项不是配置；前置 `-c` 和 `--config-env`/`--exec-path` 本来就被网关拦截，`git config` 子命令也不在允许列表里），没有打补丁。
 

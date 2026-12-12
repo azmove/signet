@@ -3,7 +3,7 @@
 Isolated runtime context and configuration container for Signet.
 
 Encapsulates all previously module-global state (paths, limits, RuntimeConfig,
-OAuthStore, PersistentProcessManager, CheckpointStore, McpHub, MCPNotificationHub,
+PersistentProcessManager, CheckpointStore, McpHub, MCPNotificationHub,
 auth rate-limiter, write-pause gate, async job locks/events/semaphores, loggers)
 so `create_app(home_dir=...)` can instantiate independent in-process ASGI apps
 with zero import-time side effects.
@@ -128,7 +128,6 @@ class RuntimeConfig:
         vision_auto: bool = True,
         public_url: str,
         setup_required: bool,
-        api_token: str,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
@@ -156,7 +155,6 @@ class RuntimeConfig:
         self._vision_auto = bool(vision_auto)
         self._public_url = public_url
         self._setup_required = setup_required
-        self._api_token = api_token
         self._on_update = on_update
 
     def snapshot(self) -> dict[str, Any]:
@@ -182,7 +180,6 @@ class RuntimeConfig:
                 "vision_auto": self._vision_auto,
                 "public_url": self._public_url,
                 "setup_required": self._setup_required,
-                "api_token": self._api_token,
             }
 
     def get_workspace_root(self) -> Path:
@@ -220,10 +217,6 @@ class RuntimeConfig:
     def is_setup_required(self) -> bool:
         with self._lock:
             return self._setup_required
-
-    def get_api_token(self) -> str:
-        with self._lock:
-            return self._api_token
 
     def is_allow_broad_roots(self) -> bool:
         with self._lock:
@@ -286,7 +279,6 @@ class RuntimeConfig:
         vision_auto: bool | None = None,
         public_url: str | None = None,
         setup_required: bool | None = None,
-        api_token: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Atomically update live runtime config. Returns `(new_snapshot, profile_or_setup_changed)`."""
         with self._lock:
@@ -340,8 +332,6 @@ class RuntimeConfig:
                 self._vision_auto = bool(vision_auto)
             if public_url is not None:
                 self._public_url = public_url.strip()
-            if api_token is not None:
-                self._api_token = api_token
             if setup_required is not None:
                 self._setup_required = bool(setup_required)
             changed_tools = (
@@ -368,7 +358,6 @@ class GatewayContext:
     log_dir: Path
     bin_dir: Path
     jobs_db: Path
-    oauth_db: Path
     memory_db: Path
     collab_db: Path
     audit_log: Path
@@ -379,7 +368,6 @@ class GatewayContext:
     runtime: RuntimeConfig
     log: logging.Logger
     audit_logger: logging.Logger
-    oauth_store: Any
     notify_hub: Any
     checkpoints: Any
     procs: Any
@@ -405,12 +393,7 @@ class GatewayContext:
     job_max_finished_rows: int = JOB_MAX_FINISHED_ROWS
 
     trusted_proxy_hops: int = 1
-    # Fork (tailscale-identity): Tailscale-identity auth replaces OAuth.
-    # identity_auth_enabled defaults ON; oauth_enabled / master_token_enabled
-    # default OFF (both kept behind env flags as a break-glass only).
-    identity_auth_enabled: bool = True
-    oauth_enabled: bool = False
-    master_token_enabled: bool = False
+    # Tailscale-identity request signing is the only authentication.
     allowlist_path: Path | None = None
     ts_allowlist: Any = None
     limit_concurrency: int = DEFAULT_LIMIT_CONCURRENCY
@@ -560,11 +543,8 @@ class GatewayContext:
         return self.runtime.get_workspace_root()
 
     def redact(self, text: str) -> str:
-        cur_tok = self.runtime.get_api_token()
         cur_vkey = self.runtime.get_vision_api_key()
         extras: list[str] = []
-        if cur_tok:
-            extras.append(cur_tok)
         if cur_vkey and len(cur_vkey) >= 8:
             extras.append(cur_vkey)
         return cfg.redact_secrets(text, tuple(extras))
@@ -1041,7 +1021,6 @@ def init_context(
     log_dir = resolved_home / "logs"
     bin_dir = resolved_home / "bin"
     jobs_db = state_dir / "task_jobs.db"
-    oauth_db = state_dir / "oauth.db"
     memory_db = state_dir / "memory.db"
     collab_db = state_dir / "collab.db"
     audit_log = log_dir / "signet_audit.jsonl"
@@ -1093,10 +1072,9 @@ def init_context(
         MAX_OUTPUT_CHARS_CEILING,
     )
     trusted_proxy_hops = _get_int("SIGNET_TRUSTED_PROXY_HOPS", 1, 0, 10)
-    # Fork (tailscale-identity): auth-mode flags.
-    identity_auth_enabled = _get_bool("SIGNET_IDENTITY_AUTH", True)
-    oauth_enabled = _get_bool("SIGNET_OAUTH_ENABLED", False)
-    master_token_enabled = _get_bool("SIGNET_MASTER_TOKEN_ENABLED", False)
+    # Legacy auth env entries (SIGNET_TOKEN / SIGNET_OAUTH_ENABLED /
+    # SIGNET_MASTER_TOKEN_ENABLED / SIGNET_IDENTITY_AUTH) in an existing
+    # signet.env are ignored: signing is the only authentication.
     allowlist_raw = get_setting("SIGNET_ALLOWLIST_PATH", "").strip()
     allowlist_path = (
         Path(allowlist_raw).expanduser()
@@ -1128,16 +1106,7 @@ def init_context(
     if search_engine_pref not in ("auto", "rg", "python"):
         search_engine_pref = "auto"
 
-    tok = get_setting("SIGNET_TOKEN", "")
-    ok_tok, reason = cfg.validate_gateway_token(tok)
-    if ok_tok:
-        init_token = tok
-        init_setup_required = allow_setup_ui and _get_bool("SIGNET_SETUP_REQUIRED", False)
-    elif allow_setup_ui and not tok.strip():
-        init_token = ""
-        init_setup_required = True
-    else:
-        raise RuntimeError(f"{reason} (checked {env_file})")
+    init_setup_required = allow_setup_ui and _get_bool("SIGNET_SETUP_REQUIRED", False)
 
     init_profile, init_allow_shell, init_read_only = _resolve_context_security_profile(
         explicit_home=explicit_home,
@@ -1207,7 +1176,6 @@ def init_context(
         vision_auto=init_vision_auto,
         public_url=init_public_url,
         setup_required=init_setup_required,
-        api_token=init_token,
         on_update=on_runtime_update,
     )
 
@@ -1228,7 +1196,6 @@ def init_context(
     )
     for rej in extra_path_rejected:
         main_log.warning("SIGNET_EXTRA_PATH rejected entry: %s", rej)
-    oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 
     ctx = GatewayContext(
@@ -1239,7 +1206,6 @@ def init_context(
         log_dir=log_dir,
         bin_dir=bin_dir,
         jobs_db=jobs_db,
-        oauth_db=oauth_db,
         memory_db=memory_db,
         collab_db=collab_db,
         audit_log=audit_log,
@@ -1248,7 +1214,6 @@ def init_context(
         runtime=runtime,
         log=main_log,
         audit_logger=audit_log_inst,
-        oauth_store=oauth_store,
         notify_hub=notify_hub,
         checkpoints=None,
         procs=None,
@@ -1260,9 +1225,6 @@ def init_context(
         max_output_chars=max_output_chars,
         max_batch_read_total_lines=max_batch_read_total_lines,
         trusted_proxy_hops=trusted_proxy_hops,
-        identity_auth_enabled=identity_auth_enabled,
-        oauth_enabled=oauth_enabled,
-        master_token_enabled=master_token_enabled,
         allowlist_path=allowlist_path,
         ts_allowlist=_build_ts_allowlist(allowlist_path),
         limit_concurrency=limit_concurrency,
@@ -1300,8 +1262,8 @@ def init_context(
     )
 
     def _extra_secrets_fn() -> list[str]:
-        cur_tok = ctx.runtime.get_api_token()
-        return [cur_tok] if cur_tok else []
+        cur_vkey = ctx.runtime.get_vision_api_key()
+        return [cur_vkey] if cur_vkey and len(cur_vkey) >= 8 else []
 
     ctx.memory = memory_store.MemoryStore(
         memory_db,

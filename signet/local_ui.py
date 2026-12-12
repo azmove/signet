@@ -5,7 +5,6 @@ Loopback-only Local Control Center (`GET /ui` + `/_local/api/*`) for Signet.
 Security invariants:
 - Strictly refuses ANY request that arrived through a proxy/tunnel (X-Forwarded-*,
   Forwarded, CF-Connecting-IP, Tailscale-*, Via) or non-loopback peer/Host -> 404.
-- Never embeds raw SIGNET_TOKEN in HTML or GET /_local/api/overview.
 - ALL mutating endpoints, folder browsing, checkpoint diffing,
   and MCP hub discovery require BOTH a per-process CSRF header (`X-Signet-UI-CSRF`)
   AND a strict loopback `Origin`/`Referer` header.
@@ -250,12 +249,10 @@ def _result_response(res: Any, *, default_error_status: int = 400) -> JSONRespon
 def build_local_ui_routes(
     *,
     bind_port: int,
-    api_token: str | Callable[[], str],
     get_overview: Callable[[], dict[str, Any]],
     set_writes_paused: Callable[[bool], bool],
     cancel_job: Callable[[str], Awaitable[dict[str, Any]]],
     get_job_output: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
-    revoke_all_oauth: Callable[[], int],
     audit_event: Callable[[str, str, str, int, dict[str, Any] | None], None],
     update_config: Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
     browse_fs: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
@@ -270,8 +267,6 @@ def build_local_ui_routes(
     hub_refresh: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
     hub_delete: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
     hub_batch: Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
-    oauth_enabled: bool = True,
-    master_token_enabled: bool = True,
 ) -> list[Route]:
     """Build loopback-only Local Control Center & local control API routes."""
     global _ACTIVE_UI_CSRF
@@ -341,16 +336,6 @@ def build_local_ui_routes(
         audit_event("127.0.0.1", "POST", "/_local/api/pause", 200, {"writes_paused": bool(cur)})
         return JSONResponse({"ok": True, "writes_paused": bool(cur)}, headers=_NO_STORE)
 
-    async def handle_token(request: Request) -> Response:
-        if not master_token_enabled:
-            return JSONResponse({"ok": False, "error": "Master token is disabled"}, status_code=404, headers=_NO_STORE)
-        blocked = _guard_local(request, require_csrf=True)
-        if blocked is not None:
-            return blocked
-        tok = api_token() if callable(api_token) else api_token
-        audit_event("127.0.0.1", "POST", "/_local/api/token", 200, {"action": "copied_local"})
-        return JSONResponse({"ok": True, "token": tok}, headers=_NO_STORE)
-
     async def handle_job_output(request: Request) -> Response:
         blocked = _guard_local(request, require_csrf=False)
         if blocked is not None:
@@ -372,16 +357,6 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": "Missing job_id"}, status_code=400, headers=_NO_STORE)
         res = await _invoke_cb(cancel_job, jid)
         return _result_response(res, default_error_status=404)
-
-    async def handle_revoke_oauth(request: Request) -> Response:
-        if not oauth_enabled:
-            return JSONResponse({"ok": False, "error": "OAuth is disabled"}, status_code=404, headers=_NO_STORE)
-        blocked = _guard_local(request, require_csrf=True)
-        if blocked is not None:
-            return blocked
-        revoked = await _invoke_cb(revoke_all_oauth)
-        audit_event("127.0.0.1", "POST", "/_local/api/oauth/revoke", 200, {"revoked_tokens": revoked})
-        return JSONResponse({"ok": True, "revoked_tokens": revoked}, headers=_NO_STORE)
 
     async def handle_update_config(request: Request) -> Response:
         blocked = _guard_local(request, require_csrf=True)
@@ -662,10 +637,8 @@ def build_local_ui_routes(
         Route("/ui", handle_ui, methods=["GET"]),
         Route("/_local/api/overview", handle_overview, methods=["GET"]),
         Route("/_local/api/pause", handle_pause, methods=["POST"]),
-        Route("/_local/api/token", handle_token, methods=["POST"]),
         Route("/_local/api/jobs/{job_id}/output", handle_job_output, methods=["GET"]),
         Route("/_local/api/jobs/{job_id}/cancel", handle_cancel_job, methods=["POST"]),
-        Route("/_local/api/oauth/revoke", handle_revoke_oauth, methods=["POST"]),
         Route("/_local/api/config", handle_update_config, methods=["POST"]),
         Route("/_local/api/fs/browse", handle_browse_fs, methods=["POST"]),
         Route("/_local/api/procs/{proc_id}/write", handle_write_proc, methods=["POST"]),

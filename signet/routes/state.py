@@ -182,7 +182,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "allow_clipboard_read": eff_clip_read,
         "builtin_memory_enabled": eff_builtin_memory,
         "mcp_endpoint": "/mcp",
-        "oauth_metadata": "/.well-known/oauth-protected-resource",
+        "auth": "Tailscale identity + Ed25519 request signing (X-Signet-Node/Timestamp/Signature)",
         "mcp_tools": mcp_tool_names + bridged_names,
         "allowed_tools": allowed_tools,
         "git_allowed_subcommands": sorted(_active_git_allowed_subcommands(ctx)),

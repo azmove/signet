@@ -89,7 +89,7 @@ def _check_owner_only_acl(path: Path) -> tuple[bool, str]:
     if IS_WIN:
         try:
             proc = subprocess.run(
-                ["icacls", str(path)],
+                [cfg.resolve_system_binary("icacls"), str(path)],
                 capture_output=True,
                 text=True,
                 encoding=locale.getpreferredencoding(False),
@@ -293,9 +293,6 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
         if key in env_map and env_map[key].strip() != "":
             return env_map[key].strip()
         return default
-
-    raw_token = _setting("SIGNET_TOKEN", "")
-    extra_tokens = (raw_token,) if raw_token else ()
     checks: list[dict[str, Any]] = []
 
     # 1. Python runtime
@@ -395,42 +392,40 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                 )
             )
 
-    # 4. Token validity (ZERO raw secret leaks)
-    tok_meta = {
-        "present": bool(raw_token),
-        "length": len(raw_token),
-        "distinct_chars": len(set(raw_token)) if raw_token else 0,
-    }
-    if not env_exists and not raw_token:
+    # 4. Identity allowlist (signing is the only authentication)
+    allowlist_raw = _setting("SIGNET_ALLOWLIST_PATH", "")
+    allowlist_path = Path(allowlist_raw).expanduser() if allowlist_raw else home / "allowlist.json"
+    if not allowlist_path.is_file():
         checks.append(
             _mk_check(
-                "config.token",
+                "config.allowlist",
                 "warn",
-                "No SIGNET_TOKEN configured yet",
-                hint="A 64-hex token is generated automatically on first 'signet up'.",
-                meta={**tok_meta, "valid": False},
+                f"No identity allowlist at {allowlist_path} (all signed requests will be denied)",
+                hint="Add nodes in /ui (Identity section) or create allowlist.json with node/node_id/public_key entries.",
+                meta={"path": str(allowlist_path), "present": False, "nodes": 0},
             )
         )
     else:
-        ok_tok, tok_err = cfg.validate_gateway_token(raw_token)
-        tok_meta["valid"] = ok_tok
-        if ok_tok:
+        try:
+            allow_data = json.loads(allowlist_path.read_text(encoding="utf-8"))
+            allow_nodes = allow_data.get("nodes", []) if isinstance(allow_data, dict) else []
+            node_count = len([n for n in allow_nodes if isinstance(n, dict) and n.get("node")])
             checks.append(
                 _mk_check(
-                    "config.token",
-                    "pass",
-                    f"SIGNET_TOKEN valid (length={len(raw_token)}, distinct={tok_meta['distinct_chars']})",
-                    meta=tok_meta,
+                    "config.allowlist",
+                    "pass" if node_count else "warn",
+                    f"Identity allowlist has {node_count} node(s)",
+                    meta={"path": str(allowlist_path), "present": True, "nodes": node_count},
                 )
             )
-        else:
+        except Exception as exc:
             checks.append(
                 _mk_check(
-                    "config.token",
+                    "config.allowlist",
                     "fail",
-                    cfg.redact_secrets(tok_err, extra_tokens),
-                    hint="Run 'signet rotate-token' to generate a strong 64-hex secret.",
-                    meta=tok_meta,
+                    f"Identity allowlist is not valid JSON: {exc}",
+                    hint="Fix allowlist.json; a malformed file means an empty allowlist (deny all).",
+                    meta={"path": str(allowlist_path), "present": True, "nodes": 0},
                 )
             )
 
@@ -603,7 +598,6 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
 
     # 9. State files readability & integrity
     state_dir = home / "state"
-    oauth_st, oauth_msg = _check_sqlite_db(state_dir / "oauth.db")
     jobs_st, jobs_msg = _check_sqlite_db(state_dir / "task_jobs.db")
     hub_path = home / "mcp_hub.json"
     hub_st, hub_msg = "absent", "not yet created"
@@ -620,7 +614,6 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
             hub_st, hub_msg = "fail", f"invalid JSON: {exc}"
 
     state_meta = {
-        "oauth_db": {"status": oauth_st, "detail": oauth_msg},
         "task_jobs_db": {"status": jobs_st, "detail": jobs_msg},
         "mcp_hub_json": {"status": hub_st, "detail": hub_msg},
     }
@@ -640,7 +633,7 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
             _mk_check(
                 "state.integrity",
                 "pass",
-                f"oauth.db={oauth_st}, task_jobs.db={jobs_st}, mcp_hub.json={hub_st}",
+                f"task_jobs.db={jobs_st}, mcp_hub.json={hub_st}",
                 meta=state_meta,
             )
         )
@@ -692,7 +685,7 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                     _mk_check(
                         "tunnel.live_probe",
                         "fail",
-                        cfg.redact_secrets(f"GET {probe_url} failed: {exc}", extra_tokens),
+                        cfg.redact_secrets(f"GET {probe_url} failed: {exc}"),
                         hint="Verify Signet is running and your tunnel (e.g. Tailscale Funnel) is active.",
                     )
                 )

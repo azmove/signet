@@ -1741,7 +1741,7 @@ def _spec_collect_ports(ctx: GatewayContext, eff_shell: bool) -> dict[str, Any]:
     try:
         if os.name == "nt":
             proc = subprocess.run(
-                ["netstat", "-ano", "-p", "tcp"],
+                [cfg.resolve_system_binary("netstat"), "-ano", "-p", "tcp"],
                 capture_output=True,
                 timeout=1.5,
                 creationflags=creationflags,
@@ -1759,7 +1759,7 @@ def _spec_collect_ports(ctx: GatewayContext, eff_shell: bool) -> dict[str, Any]:
                 if not pid_to_img:
                     try:
                         tl = subprocess.run(
-                            ["tasklist", "/FO", "CSV", "/NH"],
+                            [cfg.resolve_system_binary("tasklist"), "/FO", "CSV", "/NH"],
                             capture_output=True,
                             timeout=2.0,
                             creationflags=creationflags,

@@ -10,17 +10,20 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tai
 set -euo pipefail
 WORKSPACE="${WORKSPACE:-$HOME/muse}"
 SIGNET_BIN="${SIGNET_BIN:-$HOME/.local/bin/signet}"
+# Resolve tailscale to an absolute path once (SIGNET_TAILSCALE_BIN overrides);
+# the gateway does the same for `tailscale whois` auth checks.
+TAILSCALE_BIN="${SIGNET_TAILSCALE_BIN:-$(command -v tailscale || true)}"
 
 # 等 Tailscale 就绪再发布（开机自启时 tailscaled 可能还没起来）
 ensure_serve() {
   for i in $(seq 1 60); do
-    if tailscale status >/dev/null 2>&1; then
+    if [ -n "$TAILSCALE_BIN" ] && "$TAILSCALE_BIN" status >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
   # serve 配置跨重启保留；发布失败只警告，不挡网关启动
-  tailscale serve --bg --https=443 http://127.0.0.1:8787 || echo "警告：tailscale serve 发布失败，网关继续启动，稍后手动检查 serve status"
+  if [ -n "$TAILSCALE_BIN" ]; then "$TAILSCALE_BIN" serve --bg --https=443 http://127.0.0.1:8787; else false; fi || echo "警告：tailscale serve 发布失败，网关继续启动，稍后手动检查 serve status"
 }
 
 signet_up() {

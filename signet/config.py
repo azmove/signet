@@ -24,16 +24,34 @@ from typing import Any
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parent
 
-TOKEN_MIN_LEN = 32
-TOKEN_MIN_DISTINCT_CHARS = 12
-TOKEN_PLACEHOLDER_PREFIXES = (
-    "REPLACE_WITH_",
-    "CHANGEME",
-    "EXAMPLE",
-    "YOUR_TOKEN",
-    "PUT_YOUR_",
-    "INSERT_",
-)
+_SYSTEM_BIN_CACHE: dict[str, str] = {}
+_SYSTEM_BIN_LOCK = threading.Lock()
+
+
+def resolve_system_binary(name: str) -> str:
+    """Resolve an OS system utility to an absolute path once and cache it.
+
+    Partial names are dangerous on Windows (CreateProcess searches the
+    application/current directory before PATH) and mutable-PATH dependent
+    elsewhere.  On Windows the System32 copy wins; otherwise PATH lookup
+    via shutil.which.  Falls back to the bare name only when the utility
+    cannot be found at all (callers already handle OSError).
+    """
+    with _SYSTEM_BIN_LOCK:
+        cached = _SYSTEM_BIN_CACHE.get(name)
+        if cached:
+            return cached
+        resolved = ""
+        if os.name == "nt":
+            system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+            candidate = Path(system_root) / "System32" / f"{name}.exe"
+            if candidate.is_file():
+                resolved = str(candidate)
+        if not resolved:
+            resolved = shutil.which(name) or ""
+        result = resolved or name
+        _SYSTEM_BIN_CACHE[name] = result
+        return result
 
 
 def _strip_quotes(val: str) -> str:
@@ -83,23 +101,6 @@ def get_setting(key: str, default: str = "", *, home: Path | None = None) -> str
     if key in env_map and env_map[key].strip() != "":
         return env_map[key].strip()
     return default
-
-
-def validate_gateway_token(token: str) -> tuple[bool, str]:
-    """Enforce strong, non-placeholder Bearer token requirements."""
-    tok = (token or "").strip()
-    if not tok:
-        return False, "SIGNET_TOKEN is missing"
-    if any(ch.isspace() or ord(ch) < 32 for ch in tok):
-        return False, "SIGNET_TOKEN must not contain whitespace or control characters"
-    if len(tok) < TOKEN_MIN_LEN:
-        return False, f"SIGNET_TOKEN too short (<{TOKEN_MIN_LEN} chars)"
-    upper = tok.upper()
-    if upper.startswith(TOKEN_PLACEHOLDER_PREFIXES) or "REPLACE_WITH_" in upper:
-        return False, "SIGNET_TOKEN appears to be a public placeholder; generate a real secret via signet up or signet rotate-token"
-    if len(set(tok)) < TOKEN_MIN_DISTINCT_CHARS:
-        return False, f"SIGNET_TOKEN has too little entropy (<{TOKEN_MIN_DISTINCT_CHARS} distinct chars)"
-    return True, ""
 
 
 def get_workspace_root(home: Path | None = None) -> Path:
@@ -239,7 +240,7 @@ def _get_windows_user_principal() -> str:
     principal = ""
     try:
         proc = subprocess.run(
-            ["whoami", "/user", "/fo", "csv", "/nh"],
+            [resolve_system_binary("whoami"), "/user", "/fo", "csv", "/nh"],
             capture_output=True,
             text=True,
             encoding=locale.getpreferredencoding(False),
@@ -292,7 +293,7 @@ def tighten_file_acl(
         sys_grant = "*S-1-5-18:(OI)(CI)(F)" if is_dir else "*S-1-5-18:(F)"
         try:
             proc = subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", grant, sys_grant],
+                [resolve_system_binary("icacls"), str(path), "/inheritance:r", "/grant:r", grant, sys_grant],
                 capture_output=True,
                 text=True,
                 encoding=locale.getpreferredencoding(False),
@@ -335,8 +336,6 @@ def upsert_env_atomic(
         raise ValueError("updates must be a dict[str, str]")
 
     target = Path(env_path)
-    existing_map = parse_env_file(target) if target.is_file() else {}
-    token_already_set = bool(existing_map.get("SIGNET_TOKEN", "").strip())
 
     clean_updates: dict[str, str] = {}
     for raw_k, raw_v in updates.items():
@@ -349,15 +348,7 @@ def upsert_env_atomic(
         k = raw_k.strip()
         if not k:
             raise ValueError("env key must not be empty")
-        if k == "SIGNET_TOKEN":
-            if not allow_token_create:
-                raise ValueError("SIGNET_TOKEN cannot be modified unless allow_token_create=True")
-            if token_already_set:
-                raise ValueError("SIGNET_TOKEN is already set and cannot be overwritten via upsert_env_atomic")
-            ok_tok, tok_reason = validate_gateway_token(raw_v)
-            if not ok_tok:
-                raise ValueError(tok_reason)
-        elif k not in ENV_UPSERT_ALLOWED_KEYS:
+        if k not in ENV_UPSERT_ALLOWED_KEYS:
             raise ValueError(f"Disallowed config key for env upsert: {k}")
         clean_updates[k] = raw_v
 

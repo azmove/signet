@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import hashlib
 import json
 import logging
 import re
@@ -14,14 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from ..oauth_server import (
-    _cors_headers,
-    _no_store_json,
-    _read_bounded_bytes,
-    _resolve_public_base_url,
-    _sha256_hex,
-)
-from ..ts_identity import has_identity_headers
+from ..ts_identity import HEADER_NODE, has_identity_headers
 from .dispatch import SUPPORTED_MCP_VERSIONS, handle_jsonrpc_message
 from .schemas import _compact_json
 
@@ -42,6 +36,91 @@ _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SERVER_ISSUED_SESSION_ID_RE = re.compile(r"^signet_mcp_[0-9a-f]{24,32}$")
 _SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 MAX_SESSION_CLIENT_NAMES = 256
+
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
+
+
+def _sha256_hex(val: str) -> str:
+    return hashlib.sha256(val.encode("utf-8")).hexdigest()
+
+
+def _cors_headers(request: Request, *, allow_methods: str = "GET, POST, DELETE, OPTIONS") -> dict[str, str]:
+    origin = (request.headers.get("origin") or "").strip()
+    allow_origin = origin if origin and not any(ch in origin for ch in ("\r", "\n")) else "*"
+    hdrs = {
+        "Access-Control-Allow-Origin": allow_origin,
+        "Access-Control-Allow-Methods": allow_methods,
+        "Access-Control-Allow-Headers": (
+            "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, "
+            "Last-Event-ID, X-Signet-Client, X-Signet-Node, "
+            "X-Signet-Timestamp, X-Signet-Signature"
+        ),
+        "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate",
+        "Access-Control-Max-Age": "600",
+    }
+    if allow_origin != "*":
+        hdrs["Vary"] = "Origin"
+    return hdrs
+
+
+def _preflight_handler(allow_methods: str) -> Callable[[Request], Any]:
+    async def _handle_options(request: Request) -> Response:
+        hdrs = _cors_headers(request, allow_methods=allow_methods)
+        hdrs["Cache-Control"] = "no-store"
+        return Response(status_code=204, headers=hdrs)
+
+    return _handle_options
+
+
+def _no_store_json(
+    payload: dict[str, Any],
+    status_code: int = 200,
+    headers: dict[str, str] | None = None,
+    *,
+    request: Request | None = None,
+    allow_methods: str = "GET, POST, DELETE, OPTIONS",
+) -> JSONResponse:
+    h: dict[str, str] = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+    if request is not None:
+        h.update(_cors_headers(request, allow_methods=allow_methods))
+    if headers:
+        h.update(headers)
+    return JSONResponse(payload, status_code=status_code, headers=h)
+
+
+def _resolve_public_base_url(
+    request: Request,
+    *,
+    public_url: str,
+    bind_port: int,
+    trusted_proxy_hops: int,
+) -> str:
+    peer = request.client.host if request.client else ""
+    if trusted_proxy_hops > 0 and peer in ("127.0.0.1", "::1"):
+        xf_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if xf_proto in ("https", "http") and xf_host and _SAFE_HOST_RE.match(xf_host):
+            return f"{xf_proto}://{xf_host}"
+    cfg_url = str(public_url or "").strip().rstrip("/")
+    if cfg_url.startswith(("https://", "http://")) and "YOUR-HOST" not in cfg_url:
+        return cfg_url
+    host = (request.headers.get("host") or f"127.0.0.1:{bind_port}").strip()
+    if not _SAFE_HOST_RE.match(host):
+        host = f"127.0.0.1:{bind_port}"
+    scheme = request.url.scheme if request.url.scheme in ("http", "https") else "http"
+    return f"{scheme}://{host}"
+
+
+async def _read_bounded_bytes(request: Request, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Request body exceeds {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
 
 
 class MCPNotificationHub:
@@ -203,12 +282,16 @@ class _ManagedSSEResponse(StreamingResponse):
         self._run_cleanup()
 
 
-def extract_token_fp(request: Request) -> str:
-    raw_auth = (request.headers.get("authorization") or "").strip()
-    if len(raw_auth) >= 7 and raw_auth[:6].lower() == "bearer" and raw_auth[6].isspace():
-        tok = raw_auth[7:].strip()
-        if tok:
-            return _sha256_hex(tok)[:16]
+def extract_caller_fp(request: Request) -> str:
+    """Stable per-caller fingerprint for session bookkeeping.
+
+    Keyed on the claimed Tailscale node name; the signature check has
+    already bound that name to the node's key before session state is
+    attached to an authenticated request.
+    """
+    node = (request.headers.get(HEADER_NODE) or "").strip()
+    if node:
+        return _sha256_hex(node)[:16]
     return ""
 
 
@@ -225,10 +308,7 @@ def mcp_auth_challenge(rt: MCPServerRuntime, request: Request, err_resp: JSONRes
     for k, v in _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS").items():
         err_resp.headers[k] = v
     if err_resp.status_code == 401:
-        base = public_base_url(rt, request)
-        err_resp.headers["WWW-Authenticate"] = (
-            f'Bearer realm="signet", resource_metadata="{base}/.well-known/oauth-protected-resource"'
-        )
+        err_resp.headers["WWW-Authenticate"] = 'Signet-Tailscale realm="signet"'
     return err_resp
 
 
@@ -251,11 +331,8 @@ def audit_unauth_discovery(rt: MCPServerRuntime, request: Request) -> None:
 
 def unauth_discovery_401(rt: MCPServerRuntime, request: Request, *, head_only: bool = False) -> Response:
     audit_unauth_discovery(rt, request)
-    base = public_base_url(rt, request)
     hdrs = _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
-    hdrs["WWW-Authenticate"] = (
-        f'Bearer realm="signet", resource_metadata="{base}/.well-known/oauth-protected-resource"'
-    )
+    hdrs["WWW-Authenticate"] = 'Signet-Tailscale realm="signet"' 
     hdrs["Cache-Control"] = "no-store"
     if head_only:
         return Response(status_code=401, headers=hdrs)
@@ -263,7 +340,12 @@ def unauth_discovery_401(rt: MCPServerRuntime, request: Request, *, head_only: b
         {
             "ok": False,
             "error": "Unauthorized",
-            "hint": "Authenticate via OAuth 2.1 or Authorization: Bearer <SIGNET_TOKEN>.",
+            "hint": (
+                "Sign the request with the node's Ed25519 key and send "
+                "X-Signet-Node / X-Signet-Timestamp / X-Signet-Signature "
+                "headers; the signature covers "
+                "METHOD\\nPATH[?query]\\nTIMESTAMP\\nSHA256_HEX(body)."
+            ),
         },
         status_code=401,
         headers=hdrs,
@@ -318,9 +400,10 @@ def audit_unauth_delete_noop(rt: MCPServerRuntime, ip: str) -> None:
 
 
 async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
-    # Unauthenticated discovery probes (missing Authorization header) return 401 + RFC 9728
-    # WWW-Authenticate WITHOUT calling check_auth/record_auth_failure so clients never self-429.
-    if not request.headers.get("authorization", "").strip() and not has_identity_headers(request.headers):
+    # Unauthenticated discovery probes (missing Signet identity headers)
+    # return 401 + WWW-Authenticate WITHOUT calling
+    # check_auth/record_auth_failure so clients never self-429.
+    if not has_identity_headers(request.headers):
         return unauth_discovery_401(rt, request)
     rt.attach_session_client_name(request)
     ok, err = await rt.run_check_auth(request)

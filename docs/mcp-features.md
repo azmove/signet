@@ -3,7 +3,7 @@
 > 生成时间：2026-12-10；更新时间：2026-12-12（Signet 改名）
 > 网关：`https://mac-studio.example.ts.net/mcp`（Signet 1.0.0，独立项目）
 > 工作区：`~/muse`（macOS，Power 模式，允许 shell）
-> 认证：Tailscale 身份 + Ed25519 请求签名（OAuth / master token 过渡兜底）
+> 认证：Tailscale 身份 + Ed25519 请求签名（唯一鉴权方式）
 > 工具总数：24 个
 > 访问方式：仅 Tailscale 内网（2026-12-10 已关闭 Tailscale Funnel，改用 `tailscale serve`；公网无法访问）
 > 运行中的网关：Signet 1.0.0，LaunchAgent `com.azmove.signet` 常驻监督
@@ -60,7 +60,7 @@
 ## 权限与限制
 
 - 文件工具（`files_*`、检查点等）限制在 `~/muse` 内，读工作区外路径（如 `/etc/hosts`）会被拒绝；敏感路径（.ssh、.aws、.env、密钥文件等）也被屏蔽。
-- **shell 不受工作区限制**：`shell_exec`、`exec_tool`、`job_submit` 以本机 macOS 用户（uid 501）身份运行，可读写整个 home 目录、系统文件，访问内网；`sudo` 仍需 Mac 密码，不是 root。MCP 令牌等于本机账号的完整权限。
+- **shell 不受工作区限制**：`shell_exec`、`exec_tool`、`job_submit` 以本机 macOS 用户（uid 501）身份运行，可读写整个 home 目录、系统文件，访问内网；`sudo` 仍需 Mac 密码，不是 root。白名单节点的私钥等于本机账号的完整权限。
 - 文件读取单次最多 800 行、单个文件 10 MiB，写入最多 2 MiB。
 - 同步命令最多 30 秒，异步任务最多 600 秒，最多 3 个并发任务、20 个排队任务。
 - Mac Studio 需开机且 Tailscale 在线才能访问；Muse 经 Tailscale 内网隧道连接。
@@ -69,7 +69,7 @@
 
 ## 安全说明（2026-12-10 审计）
 
-- 审计结论：未发现后门、硬编码凭证、偷传数据；OAuth 实现扎实（强制 PKCE、token 只存哈希、限流）。
+- 审计结论：未发现后门、硬编码凭证、偷传数据。
 - 已知问题：`local_http_check` 可向本机回环服务发改状态的请求；collab 活动日志会明文保存命令原文。
 - 已证伪（2026-12-10 实测）：审计中提到的 `git commit -c core.editor=<命令>` 配置注入跑不通——Apple Git 2.54.0 下子命令后的 `-c` 是子命令选项（commit 是复用信息、switch 是建分支、branch 是复制、diff/show 是精简摘要），不是配置；前置 `-c` 和 `--config-env`/`--exec-path` 本来就被网关拦截，`git config` 子命令也不在允许列表里。没有打补丁。
-- 审计报告保存在 Muse 云端工作区：`workspace/gembridge-audit/gembridge-security-audit-2026-12-10.md`。
+- 审计报告保存在 Muse 云端工作区（不在本仓库里）。

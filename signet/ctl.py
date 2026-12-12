@@ -8,7 +8,7 @@ Cross-Platform Supervisor for Signet (ctl.py)
 - Linux / macOS: fcntl exclusive lockfile + SIGTERM/SIGINT handler + child process group cleanup.
 
 Usage:
-  python signet/ctl.py [run|status|stop|restart|rotate-token] [--home DIR]
+  python signet/ctl.py [run|status|stop|restart] [--home DIR]
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
-import secrets
 import shutil
 import signal
 import subprocess
@@ -449,7 +448,7 @@ def _pid_is_signet(pid: int, expected_script: str) -> bool:
             return False
     try:
         p = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            [cfg.resolve_system_binary("ps"), "-p", str(pid), "-o", "command="],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -475,7 +474,7 @@ def _terminate_verified_pid(pid: int, *, wait_s: float = 3.5, use_pgid: bool = F
     if IS_WIN:
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                [cfg.resolve_system_binary("taskkill"), "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
                 timeout=5,
                 creationflags=CREATE_NO_WINDOW,
@@ -515,7 +514,7 @@ def _terminate_child(proc: subprocess.Popen, lg: logging.Logger) -> None:
     if IS_WIN:
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                [cfg.resolve_system_binary("taskkill"), "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True,
                 timeout=5,
                 creationflags=CREATE_NO_WINDOW,
@@ -611,8 +610,7 @@ def run_forever(ctx: CtlContext) -> None:
     child_env["SIGNET_HOME"] = str(ctx.home_dir)
     child_env["SIGNET_ENV_FILE"] = str(ctx.env_file)
 
-    token = cfg.get_setting("SIGNET_TOKEN", "", home=ctx.home_dir)
-    extra_tokens = (token,) if token else ()
+    extra_tokens = ()
 
     current_proc: subprocess.Popen | None = None
     stopping = False
@@ -687,7 +685,7 @@ def _discover_signet_pids() -> tuple[list[int], list[int]]:
     ):
         try:
             out = subprocess.run(
-                ["pgrep", "-f", pattern], capture_output=True, text=True, timeout=5
+                [cfg.resolve_system_binary("pgrep"), "-f", pattern], capture_output=True, text=True, timeout=5
             ).stdout
         except Exception:
             continue
@@ -806,23 +804,11 @@ def status(ctx: CtlContext) -> None:
     print(f"local /health : {code} ({ctx.local_health})")
     print(f"stderr_log    : {ctx.stderr_log}")
     if code != 200 and ctx.stderr_log.is_file():
-        tok = cfg.get_setting("SIGNET_TOKEN", "", home=ctx.home_dir)
-        tail = _tail_lines(ctx.stderr_log, max_lines=5, extra_tokens=(tok,) if tok else ())
+        tail = _tail_lines(ctx.stderr_log, max_lines=5)
         if tail:
             print("recent_stderr :")
             for ln in tail:
                 print(f"  {ln}")
-
-
-def rotate_token(ctx: CtlContext) -> None:
-    if not ctx.env_file.exists():
-        raise FileNotFoundError(f"Missing {ctx.env_file}. Run `signet up` first.")
-    new_tok = secrets.token_hex(32)
-    cfg.upsert_env_values(ctx.env_file, {"SIGNET_TOKEN": new_tok})
-    ok_acl, acl_err = cfg.tighten_file_acl(ctx.env_file, is_dir=False)
-    if not ok_acl:
-        print(f"[WARN] Could not tighten permissions on {ctx.env_file}: {acl_err}", file=sys.stderr)
-    print(f"Rotated SIGNET_TOKEN in {ctx.env_file} (secret hidden). Restart Signet to apply.")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -834,7 +820,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "cmd",
         nargs="?",
         default="status",
-        choices=("run", "status", "stop", "restart", "rotate-token"),
+        choices=("run", "status", "stop", "restart"),
         help="Supervisor action (default: status)",
     )
     parser.add_argument(
@@ -856,8 +842,6 @@ def main(argv: list[str] | None = None) -> None:
         restart(ctx)
     elif args.cmd == "status":
         status(ctx)
-    elif args.cmd == "rotate-token":
-        rotate_token(ctx)
 
 
 if __name__ == "__main__":

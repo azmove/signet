@@ -32,6 +32,12 @@ _HIDDEN_CSRF_RE = re.compile(r'name="csrf"\s+value="([^"]+)"')
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_request(
     app: Starlette,
     method: str,
@@ -43,6 +49,7 @@ async def _asgi_request(
     client: tuple[str, int] = ("127.0.0.1", 54321),
     port: int = 18901,
 ) -> tuple[int, dict[str, str], bytes]:
+    headers = translate_auth_headers(headers, method, path, body, query)
     hdrs: list[tuple[bytes, bytes]] = [(b"host", f"127.0.0.1:{port}".encode("ascii"))]
     if body:
         hdrs.append((b"content-length", str(len(body)).encode("ascii")))
@@ -186,25 +193,19 @@ async def _get_ui_csrf_headers(app: Starlette, port: int = 18901) -> dict[str, s
     }
 
 
-async def _register_oauth_client(
+async def _register_client(
     app: Starlette,
     client_name: str = "GeminiWeb",
     redirect_uri: str = "https://client.example/oauth/cb",
     port: int = 18901,
 ) -> str:
-    st, _, data = await _asgi_json(
-        app,
-        "POST",
-        "/oauth/register",
-        {"client_name": client_name, "redirect_uris": [redirect_uri]},
-        port=port,
-    )
-    if st != 201 or not data or not data.get("client_id"):
-        raise AssertionError(f"DCR failed: {st} {data}")
-    return str(data["client_id"])
+    """Signing-only auth has no client registration; kept as a no-op stub
+    so multi-principal tests read the same.  Identity comes from the
+    allowlisted node (see tests/__init__.py alias: tokens)."""
+    return "test-client-id"
 
 
-async def _authorize_oauth_grant(
+async def _authorize_grant(
     app: Starlette,
     *,
     client_id: str,
@@ -214,84 +215,10 @@ async def _authorize_oauth_grant(
     client_alias: str = "",
     port: int = 18901,
 ) -> tuple[str, dict[str, Any]]:
-    """Run full PKCE /oauth/authorize -> /oauth/token flow; returns (access_token, resolved_grant)."""
-    verifier, challenge = _pkce_pair()
-    state = secrets.token_hex(8)
-    qs = urlencode(
-        {
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "state": state,
-            "scope": "mcp:tools",
-            "resource": f"http://127.0.0.1:{port}/mcp",
-        }
-    )
-    st_g, _, raw_g = await _asgi_request(app, "GET", "/oauth/authorize", query=qs, port=port)
-    if st_g != 200:
-        raise AssertionError(f"GET /oauth/authorize returned {st_g}")
-    m = _HIDDEN_CSRF_RE.search(raw_g.decode("utf-8"))
-    if not m:
-        raise AssertionError("Missing hidden CSRF token in /oauth/authorize HTML")
-    form_csrf = m.group(1)
-
-    form_fields: dict[str, str] = {
-        "csrf": form_csrf,
-        "response_type": "code",
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-        "state": state,
-        "scope": "mcp:tools",
-        "resource": f"http://127.0.0.1:{port}/mcp",
-        "gateway_token": pairing_code if pairing_code else gateway_token,
-        "client_alias": client_alias,
-    }
-
-    st_p, hdr_p, raw_p = await _asgi_request(
-        app,
-        "POST",
-        "/oauth/authorize",
-        body=urlencode(form_fields).encode("utf-8"),
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        port=port,
-    )
-    if st_p != 302:
-        raise AssertionError(f"POST /oauth/authorize expected 302, got {st_p}: {raw_p.decode('utf-8', 'replace')[:300]}")
-    loc = hdr_p.get("location", "")
-    parsed = parse_qs(urlparse(loc).query)
-    code = (parsed.get("code") or [""])[0]
-    if not code:
-        raise AssertionError(f"Missing auth code in redirect: {loc}")
-
-    tok_form = urlencode(
-        {
-            "grant_type": "authorization_code",
-            "code": code,
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "code_verifier": verifier,
-        }
-    ).encode("utf-8")
-    st_t, _, raw_t = await _asgi_request(
-        app,
-        "POST",
-        "/oauth/token",
-        body=tok_form,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        port=port,
-    )
-    if st_t != 200:
-        raise AssertionError(f"POST /oauth/token failed: {st_t} {raw_t.decode('utf-8', 'replace')}")
-    tok_obj = json.loads(raw_t.decode("utf-8"))
-    access_token = str(tok_obj["access_token"])
-    resolved = app.state.ctx.oauth_store.resolve_access_token(access_token)
-    if not resolved:
-        raise AssertionError("Fresh OAuth access token failed to resolve")
-    return access_token, resolved
+    """Return an alias token that the test signing layer maps to a node
+    named exactly client_alias, plus a grant-shaped dict."""
+    alias = client_alias or "agent"
+    return f"alias:{alias}", {"alias": alias, "client_id": client_id, "client_name": "GeminiWeb"}
 
 
 async def _mcp_call_tool(
@@ -362,7 +289,7 @@ class TestV090MemorySearchAndSecretGuard(unittest.TestCase):
             kind="decision",
             tags=["sqlite", "记忆"],
             author="gemini-pro1",
-            principal_id="oauth:fam1",
+            principal_id="tailscale:gemini-pro1",
             trust_tier="agent",
         )
         m_sym = self.mem.save_memory(
@@ -373,7 +300,7 @@ class TestV090MemorySearchAndSecretGuard(unittest.TestCase):
             kind="fact",
             tags=["http", "spec"],
             author="gemini-pro2",
-            principal_id="oauth:fam2",
+            principal_id="tailscale:gemini-pro2",
             trust_tier="agent",
         )
 
@@ -437,14 +364,14 @@ class TestV090MemorySearchAndSecretGuard(unittest.TestCase):
                         title=f"note-{label}",
                         content=sample,
                         author="agent-a",
-                        principal_id="oauth:fam1",
+                        principal_id="tailscale:gemini-pro1",
                         trust_tier="agent",
                     )
                 with self.assertRaises(ValueError, msg=f"CollabStore failed to reject {label}"):
                     self.collab.post_message(
                         body=sample,
                         author="agent-a",
-                        principal_id="oauth:fam1",
+                        principal_id="tailscale:gemini-pro1",
                         trust_tier="agent",
                     )
 
@@ -462,7 +389,7 @@ class TestV090MemorySearchAndSecretGuard(unittest.TestCase):
                         content="clean content without secrets",
                         tags=["safe", bad_tag],
                         author="agent-a",
-                        principal_id="oauth:fam1",
+                        principal_id="tailscale:gemini-pro1",
                         trust_tier="agent",
                     )
 
@@ -586,7 +513,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     self.assertEqual(st, 200)
                     self.assertTrue((mcp_dir.get("result") or {}).get("isError"), mcp_dir)
 
-                    # Live gateway API token rejected in remote memory & collab writes (400)
+                    # Raw secret patterns rejected in remote memory & collab writes (400)
                     st, _, d = await _asgi_json(
                         app,
                         "POST",
@@ -601,7 +528,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         app,
                         "POST",
                         "/v1/collab/posts",
-                        {"body": f"leaked token {token}", "kind": "finding"},
+                        {"body": f"leaked Bearer {token}", "kind": "finding"},
                         headers=auth_hdr,
                         port=port,
                     )
@@ -692,9 +619,9 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_oauth_family_id_multi_account_identity_and_instant_revocation(self) -> None:
+    def test_node_identity_multi_account_and_instant_revocation(self) -> None:
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="signet_v090_oauth_id_") as td:
+            with tempfile.TemporaryDirectory(prefix="signet_v090_node_id_") as td:
                 root = Path(td)
                 home = root / "home"
                 ws = root / "ws"
@@ -705,127 +632,21 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
 
                 async with _asgi_lifespan(app):
                     ui_hdrs = await _get_ui_csrf_headers(app, port=port)
-                    client_id = await _register_oauth_client(app, client_name="GeminiWeb", port=port)
+                    # Two distinct allowlisted nodes = two distinct principals.
+                    # Unique names: revocation below mutates the shared test
+                    # allowlist, so do not reuse aliases other tests need.
+                    tok_a = "alias:node-a-rev"
+                    tok_b = "alias:node-b-keep"
 
-                    # Reserved aliases rejected (400) on pairing-code creation
-                    for bad_alias in ("human", "chief", "system", "HUMAN", "Chief"):
-                        st_bad, _, _ = await _asgi_json(
-                            app,
-                            "POST",
-                            "/_local/api/oauth/pairing-code",
-                            {"alias": bad_alias},
-                            headers=ui_hdrs,
-                            port=port,
+                    # OAuth/pairing surface is gone
+                    for path in ("/oauth/register", "/oauth/authorize", "/_local/api/oauth/pairing-code"):
+                        st_gone, _, _ = await _asgi_request(
+                            app, "POST", path, body=b"{}", headers={**ui_hdrs, "Content-Type": "application/json"}, port=port
                         )
-                        self.assertEqual(st_bad, 400, f"Expected 400 for reserved pairing alias {bad_alias!r}")
+                        self.assertEqual(st_gone, 404, path)
 
-                    # Create pairing code #1 without alias; test reserved alias rejection on /oauth/authorize
-                    # does NOT burn the pairing code
-                    st_pc1, _, pc1 = await _asgi_json(
-                        app,
-                        "POST",
-                        "/_local/api/oauth/pairing-code",
-                        {},
-                        headers=ui_hdrs,
-                        port=port,
-                    )
-                    self.assertEqual(st_pc1, 200, pc1)
-                    code1 = pc1["code"]
-
-                    v_bad, c_bad = _pkce_pair()
-                    qs_bad = urlencode(
-                        {
-                            "response_type": "code",
-                            "client_id": client_id,
-                            "redirect_uri": "https://client.example/oauth/cb",
-                            "code_challenge": c_bad,
-                            "code_challenge_method": "S256",
-                            "state": "s_bad",
-                            "scope": "mcp:tools",
-                        }
-                    )
-                    st_g, _, raw_g = await _asgi_request(app, "GET", "/oauth/authorize", query=qs_bad, port=port)
-                    self.assertEqual(st_g, 200)
-                    form_csrf = _HIDDEN_CSRF_RE.search(raw_g.decode("utf-8")).group(1)  # type: ignore[union-attr]
-                    for res_alias in ("human", "chief", "system"):
-                        st_r, _, raw_r = await _asgi_request(
-                            app,
-                            "POST",
-                            "/oauth/authorize",
-                            body=urlencode(
-                                {
-                                    "csrf": form_csrf,
-                                    "response_type": "code",
-                                    "client_id": client_id,
-                                    "redirect_uri": "https://client.example/oauth/cb",
-                                    "code_challenge": c_bad,
-                                    "code_challenge_method": "S256",
-                                    "state": "s_bad",
-                                    "scope": "mcp:tools",
-                                    "gateway_token": code1,
-                                    "client_alias": res_alias,
-                                }
-                            ).encode("utf-8"),
-                            headers={"Content-Type": "application/x-www-form-urlencoded"},
-                            port=port,
-                        )
-                        self.assertEqual(st_r, 400, f"Expected 400 for reserved form alias {res_alias!r}")
-                        m_next = _HIDDEN_CSRF_RE.search(raw_r.decode("utf-8"))
-                        self.assertIsNotNone(m_next)
-                        form_csrf = m_next.group(1)  # type: ignore[union-attr]
-
-                    # Now authorize Grant 1 (gemini-pro1) with the UNBURNED code1!
-                    tok_a, grant_a = await _authorize_oauth_grant(
-                        app,
-                        client_id=client_id,
-                        pairing_code=code1,
-                        client_alias="gemini-pro1",
-                        port=port,
-                    )
-                    self.assertEqual(grant_a["alias"], "gemini-pro1")
-
-                    # Pairing-code alias inheritance: create code2 with alias="gemini-pro2", leave form blank!
-                    st_pc2, _, pc2 = await _asgi_json(
-                        app,
-                        "POST",
-                        "/_local/api/oauth/pairing-code",
-                        {"alias": "gemini-pro2"},
-                        headers=ui_hdrs,
-                        port=port,
-                    )
-                    self.assertEqual(st_pc2, 200, pc2)
-                    self.assertEqual(pc2["alias"], "gemini-pro2")
-                    tok_b, grant_b = await _authorize_oauth_grant(
-                        app,
-                        client_id=client_id,
-                        pairing_code=pc2["code"],
-                        client_alias="",
-                        port=port,
-                    )
-                    self.assertEqual(grant_b["alias"], "gemini-pro2")
-
-                    # Same client_id & client_name -> distinct family_id & distinct aliases!
-                    self.assertEqual(grant_a["client_id"], client_id)
-                    self.assertEqual(grant_b["client_id"], client_id)
-                    self.assertEqual(grant_a["client_name"], "GeminiWeb")
-                    self.assertEqual(grant_b["client_name"], "GeminiWeb")
-                    self.assertNotEqual(grant_a["family_id"], grant_b["family_id"])
-                    fam1 = grant_a["family_id"]
-                    fam2 = grant_b["family_id"]
-
-                    # Reserved aliases rejected (400) on /_local/api/oauth/grants/{fid}/alias
-                    for bad_alias in ("human", "chief", "system"):
-                        st_ra, _, _ = await _asgi_json(
-                            app,
-                            "POST",
-                            f"/_local/api/oauth/grants/{fam1}/alias",
-                            {"alias": bad_alias},
-                            headers=ui_hdrs,
-                            port=port,
-                        )
-                        self.assertEqual(st_ra, 400)
-
-                    # Server stamps author & ignores forged X-Signet-Client and forged author/trust_tier args
+                    # Server stamps author from the verified node and ignores
+                    # forged X-Signet-Client and forged author/trust_tier args
                     st_m, _, m_res = await _asgi_json(
                         app,
                         "POST",
@@ -843,8 +664,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         port=port,
                     )
                     self.assertEqual(st_m, 200, m_res)
-                    self.assertEqual(m_res["item"]["author"], "gemini-pro1")
-                    self.assertEqual(m_res["item"]["principal_id"], f"oauth:{fam1}")
+                    self.assertEqual(m_res["item"]["author"], "node-a-rev")
+                    self.assertEqual(m_res["item"]["principal_id"], "tailscale:node-a-rev")
                     self.assertEqual(m_res["item"]["trust_tier"], "agent")
 
                     st_p, _, p_res = await _asgi_json(
@@ -864,11 +685,11 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         port=port,
                     )
                     self.assertEqual(st_p, 200, p_res)
-                    self.assertEqual(p_res["post"]["author"], "gemini-pro2")
-                    self.assertEqual(p_res["post"]["principal_id"], f"oauth:{fam2}")
+                    self.assertEqual(p_res["post"]["author"], "node-b-keep")
+                    self.assertEqual(p_res["post"]["principal_id"], "tailscale:node-b-keep")
                     self.assertEqual(p_res["post"]["trust_tier"], "agent")
 
-                    # MCP initialize with clientInfo.name is ignored for OAuth (server alias wins)
+                    # MCP initialize clientInfo.name does not override node identity
                     st_i, h_i, _ = await _asgi_json(
                         app,
                         "POST",
@@ -891,25 +712,25 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         app,
                         tok_a,
                         "memory_manage",
-                        {"action": "save", "title": "MCP OAuth Identity", "content": "should stamp gemini-pro1"},
+                        {"action": "save", "title": "MCP Node Identity", "content": "should stamp node-a-rev"},
                         extra_headers={"Mcp-Session-Id": sid_a, "X-Signet-Client": "chief"},
                         port=port,
                     )
                     self.assertEqual(st_mc, 200)
                     sc = (mc_res.get("result") or {}).get("structuredContent") or {}
-                    self.assertEqual(sc["item"]["author"], "gemini-pro1")
+                    self.assertEqual(sc["item"]["author"], "node-a-rev")
 
-                    # Single-grant revoke_grant(fam1) INSTANTLY returns 401 on fam1 while sparing fam2 (200)
+                    # Removing node A from the allowlist revokes it instantly
+                    # (hot reload) while sparing node B.
                     st_rev, _, rev_data = await _asgi_json(
                         app,
                         "POST",
-                        f"/_local/api/oauth/grants/{fam1}/revoke",
-                        {},
+                        "/_local/api/allowlist/remove",
+                        {"node": "node-a-rev"},
                         headers=ui_hdrs,
                         port=port,
                     )
                     self.assertEqual(st_rev, 200, rev_data)
-                    self.assertGreaterEqual(rev_data.get("revoked", 0), 1)
 
                     st_a_spec, _, _ = await _asgi_json(
                         app, "GET", "/v1/spec", headers={"Authorization": f"Bearer {tok_a}"}, port=port
@@ -923,8 +744,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     st_b_mem, _, _ = await _asgi_json(
                         app, "GET", "/v1/memory", headers={"Authorization": f"Bearer {tok_b}"}, port=port
                     )
-                    self.assertEqual(st_a_spec, 401)
-                    self.assertEqual(st_a_mem, 401)
+                    self.assertEqual(st_a_spec, 403)
+                    self.assertEqual(st_a_mem, 403)
                     self.assertEqual(st_b_spec, 200)
                     self.assertEqual(st_b_mem, 200)
 
@@ -946,11 +767,11 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
 
                 async with _asgi_lifespan(app):
                     ui_hdrs = await _get_ui_csrf_headers(app, port=port)
-                    client_id = await _register_oauth_client(app, client_name="GeminiWeb", port=port)
-                    tok_a, _ = await _authorize_oauth_grant(
+                    client_id = await _register_client(app, client_name="GeminiWeb", port=port)
+                    tok_a, _ = await _authorize_grant(
                         app, client_id=client_id, gateway_token=token, client_alias="gemini-pro1", port=port
                     )
-                    tok_b, _ = await _authorize_oauth_grant(
+                    tok_b, _ = await _authorize_grant(
                         app, client_id=client_id, gateway_token=token, client_alias="gemini-pro2", port=port
                     )
 
@@ -1416,8 +1237,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     )
                     self.assertEqual(st_cfg, 200, cfg_d)
 
-                    cid = await _register_oauth_client(app, client_name="GeminiWeb", port=port)
-                    tok_a, _ = await _authorize_oauth_grant(
+                    cid = await _register_client(app, client_name="GeminiWeb", port=port)
+                    tok_a, _ = await _authorize_grant(
                         app, client_id=cid, gateway_token=token, client_alias="gemini-pro1", port=port
                     )
                     auth_a = {"Authorization": f"Bearer {tok_a}"}
@@ -1528,12 +1349,11 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     origin_only = {"Origin": f"http://127.0.0.1:{port}"}
                     proxy_hdrs = {**ui_hdrs, "X-Forwarded-For": "203.0.113.7"}
 
-                    # Prepare fixtures: 1 OAuth grant, 1 agent memory, 1 collab lease
-                    cid = await _register_oauth_client(app, client_name="GeminiWeb", port=port)
-                    tok_a, grant_a = await _authorize_oauth_grant(
+                    # Prepare fixtures: 1 agent node, 1 agent memory, 1 collab lease
+                    cid = await _register_client(app, client_name="GeminiWeb", port=port)
+                    tok_a, grant_a = await _authorize_grant(
                         app, client_id=cid, gateway_token=token, client_alias="gemini-pro1", port=port
                     )
-                    fam1 = grant_a["family_id"]
 
                     st_am, _, am_d = await _asgi_json(
                         app,
@@ -1569,8 +1389,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         ("POST", "/_local/api/collab/post", {"body": "x", "kind": "directive"}),
                         ("POST", "/_local/api/collab/promote", {"title": "t", "body": "b"}),
                         ("POST", f"/_local/api/collab/leases/{lease_id}/release", {}),
-                        ("POST", f"/_local/api/oauth/grants/{fam1}/alias", {"alias": "new-name"}),
-                        ("POST", f"/_local/api/oauth/grants/{fam1}/revoke", {}),
+                        ("POST", "/_local/api/allowlist/add", {"node": "x.example.ts.net"}),
+                        ("POST", "/_local/api/allowlist/remove", {"node": "x.example.ts.net"}),
                     ]
                     for method, path, body in proxied_checks:
                         st_px, _, _ = await _asgi_json(app, method, path, body, headers=proxy_hdrs, port=port)
@@ -1585,8 +1405,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         ("POST", "/_local/api/collab/post", {"body": "x", "kind": "directive"}),
                         ("POST", "/_local/api/collab/promote", {"title": "t", "body": "b"}),
                         ("POST", f"/_local/api/collab/leases/{lease_id}/release", {}),
-                        ("POST", f"/_local/api/oauth/grants/{fam1}/alias", {"alias": "new-name"}),
-                        ("POST", f"/_local/api/oauth/grants/{fam1}/revoke", {}),
+                        ("POST", "/_local/api/allowlist/add", {"node": "x.example.ts.net"}),
+                        ("POST", "/_local/api/allowlist/remove", {"node": "x.example.ts.net"}),
                     ]
                     for method, path, body in csrf_checks:
                         st_nc, _, _ = await _asgi_json(app, method, path, body, headers=origin_only, port=port)
@@ -1620,7 +1440,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     )
                     self.assertEqual(st_cp, 200)
 
-                    # 4. /_local/api/overview carries compact memory_summary & oauth_grants (and zero raw token)
+                    # 4. /_local/api/overview carries compact memory_summary & identity (and zero raw token)
                     st_ov, _, ov_raw = await _asgi_request(app, "GET", "/_local/api/overview", port=port)
                     self.assertEqual(st_ov, 200)
                     ov_text = ov_raw.decode("utf-8")
@@ -1633,22 +1453,30 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     self.assertGreaterEqual(ms.get("pinned_count", 0), 1)
                     self.assertGreaterEqual(ms.get("board_max_seq", 0), 1)
                     self.assertEqual(ms.get("active_leases"), 1)
-                    grants = ov.get("oauth_grants") or []
-                    self.assertEqual(len(grants), 1)
-                    self.assertEqual(grants[0]["family_id"], fam1)
-                    self.assertEqual(grants[0]["alias"], "gemini-pro1")
+                    self.assertNotIn("oauth_grants", ov)
+                    identity = ov.get("identity") or {}
+                    self.assertEqual(identity.get("auth"), "tailscale-ed25519")
+                    node_names = [n.get("node") for n in (identity.get("allowlist_nodes") or [])]
+                    self.assertIn("gemini-pro1", node_names)
 
-                    # Finish exercising remaining valid CSRF endpoints: release lease, alias rename, delete memory, revoke grant
+                    # Finish exercising remaining valid CSRF endpoints: release lease, allowlist add/remove, delete memory
                     st_rl, _, _ = await _asgi_json(
                         app, "POST", f"/_local/api/collab/leases/{lease_id}/release", {}, headers=ui_hdrs, port=port
                     )
                     self.assertEqual(st_rl, 200)
 
+                    import base64 as _b64
+
+                    scratch_key = _b64.b64encode(bytes(32)).decode("ascii")
                     st_al, _, al_d = await _asgi_json(
-                        app, "POST", f"/_local/api/oauth/grants/{fam1}/alias", {"alias": "gemini-renamed"}, headers=ui_hdrs, port=port
+                        app,
+                        "POST",
+                        "/_local/api/allowlist/add",
+                        {"node": "scratch-node.example.ts.net", "node_id": "nbSCRATCH00000000001", "public_key": scratch_key},
+                        headers=ui_hdrs,
+                        port=port,
                     )
                     self.assertEqual(st_al, 200, al_d)
-                    self.assertEqual(al_d["grant"]["alias"], "gemini-renamed")
 
                     st_del, _, _ = await _asgi_json(
                         app, "DELETE", f"/_local/api/memory/{mem_id}", headers=ui_hdrs, port=port
@@ -1656,7 +1484,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     self.assertEqual(st_del, 200)
 
                     st_rv, _, _ = await _asgi_json(
-                        app, "POST", f"/_local/api/oauth/grants/{fam1}/revoke", {}, headers=ui_hdrs, port=port
+                        app, "POST", "/_local/api/allowlist/remove", {"node": "scratch-node.example.ts.net"}, headers=ui_hdrs, port=port
                     )
                     self.assertEqual(st_rv, 200)
 
@@ -1678,11 +1506,11 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
 
                 async with _asgi_lifespan(app):
                     ui_hdrs = await _get_ui_csrf_headers(app, port=port)
-                    client_id = await _register_oauth_client(app, client_name="GeminiWeb", port=port)
-                    tok_a, _ = await _authorize_oauth_grant(
+                    client_id = await _register_client(app, client_name="GeminiWeb", port=port)
+                    tok_a, _ = await _authorize_grant(
                         app, client_id=client_id, gateway_token=token, client_alias="gemini-pro1", port=port
                     )
-                    tok_b, _ = await _authorize_oauth_grant(
+                    tok_b, _ = await _authorize_grant(
                         app, client_id=client_id, gateway_token=token, client_alias="gemini-pro2", port=port
                     )
 

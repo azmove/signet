@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Callable
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET  # untrusted OOXML/CLIXML: no entity expansion
 
 _BRACE_RE = re.compile(r"\{([^{}]+)\}")
 
@@ -574,7 +574,7 @@ def _extract_clixml_readable(block: str) -> str:
             elif tag == "Obj" and stream == "progress":
                 continue
         return "".join(chunks)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):  # ValueError covers defusedxml entity rejection
         for m in _CLIXML_S_FALLBACK_RE.finditer(xml_text):
             stream = (m.group(1) or "").strip().lower()
             if stream == "progress":

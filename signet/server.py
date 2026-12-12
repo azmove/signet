@@ -10,10 +10,10 @@ Factory entry point & backward-compatible facade:
 
 Security & UX guarantees:
 - Binds strictly to 127.0.0.1:<SIGNET_PORT> (never 0.0.0.0).
-- Every /v1/* and /jobs* endpoint (and /health when Authorization is supplied) requires
-  Authorization: Bearer <SIGNET_TOKEN> (strong non-placeholder token gate,
-  constant-time compare, rightmost XFF validation, bounded 1024-key LRU rate limiter
-  with zero-lockout 1/2s throttled valid-token recovery).
+- Every /v1/*, /jobs* and /mcp endpoint requires Tailscale-identity
+  Ed25519 request signing (allowlisted node + whois source check +
+  signature + replay cache), with rightmost-XFF validation and a bounded
+  1024-key LRU auth rate limiter with throttled signed-request recovery.
 - Workspace guardrails under SIGNET_WORKSPACE_ROOT: rejects NUL bytes, trailing
   dots/spaces, NTFS ADS colons, pre-resolve symlinks/junctions, hardlinks (st_nlink > 1),
   .git internals, sensitive filenames/paths, and root governance files.
@@ -47,114 +47,18 @@ from starlette.middleware import Middleware
 
 from . import config as cfg
 from . import exec_policy
-from . import file_ops
-from . import jobs_store
 from . import mcp_server
-from . import rest_routes
 from . import security
 from . import ui_bridge
 from .context import (
-    AUTH_GLOBAL_RECOVERY_MAX_PER_SEC,
-    AUTH_MAX_FAILS,
-    AUTH_MAX_TRACKED_IPS,
-    AUTH_RECOVERY_COOLDOWN_S,
-    AUTH_WINDOW_S,
-    BIND_HOST,
-    DEFAULT_MAX_FILE_WRITE_BYTES,
-    JOB_MAX_FINISHED_ROWS,
-    JOB_RETENTION_DAYS,
-    MAX_BATCH_READ_ITEMS,
-    MAX_BATCH_READ_TOTAL_LINES,
-    MAX_CONCURRENT_JOBS,
-    MAX_CONCURRENT_SYNC,
-    MAX_FILE_PATCH_BYTES,
-    MAX_GLOB_RESULTS,
-    MAX_IMAGE_READ_BYTES,
-    MAX_JOB_TIMEOUT,
-    MAX_LIVE_JOB_BUF_BYTES,
-    MAX_LOCAL_HTTP_BODY_BYTES,
-    MAX_MULTI_PATCH_FILES,
-    MAX_OUTLINE_FILE_BYTES,
-    MAX_OUTPUT_CHARS,
-    MAX_PY_SEARCH_FILE_BYTES,
-    MAX_PY_SEARCH_FILES,
-    MAX_PY_SEARCH_LINE_CHARS,
-    MAX_PY_SEARCH_PREVIEW_CHARS,
-    MAX_PY_SEARCH_TIMEOUT_S,
-    MAX_QUEUED_JOBS,
-    MAX_READ_FILE_BYTES,
-    MAX_READ_LINES,
-    MAX_RECURSIVE_DELETE_ENTRIES,
-    MAX_REQUEST_BODY_BYTES,
-    MAX_SESSION_FILE_BYTES,
-    MAX_SHELL_COMMAND_CHARS,
-    MAX_SYNC_PROC_BUF_BYTES,
-    MAX_SYNC_TIMEOUT,
-    PY_SEARCH_SKIP_DIRS,
-    SCRIPT_DIR,
     GatewayContext,
-    RuntimeConfig,
     init_context,
-)
-from .exec_policy import (
-    ALLOWED_ENV_KEYS,
-    GIT_ALLOWED_SUBCOMMANDS,
-    GIT_FORBIDDEN_LONG_FLAGS,
-    GIT_PROTECTED_PUSH_BRANCHES,
-    GIT_SENSITIVE_ADD_EXCLUDES,
-    GIT_VALUE_SKIP_BY_SUBCMD,
-    NEVER_PASSTHROUGH_PREFIXES,
-    NPM_BUN_ALLOWED_SCRIPTS,
-    PROXY_ENV_KEYS,
-    SECRET_ENV_SUBSTRINGS,
-    _append_bounded_bytes,
-    _decode_bytes,
-    _is_git_ref_protected_branch,
-    _is_pure_sleep_command,
-    _is_tool_call_readonly,
-    _kill_proc_tree,
-    _run_sync_proc,
-    _truncate,
-)
-from .file_ops import (
-    _PatchPlanError,
-    _atomic_write_bytes,
-    _decode_file_preserving_meta,
-    _detect_image_mime,
-    _parse_image_dimensions,
-    _detect_shell_dialect_for_bin,
-    _encode_file_preserving_meta,
-    _expand_simple_braces,
-    _extract_rg_match_path,
-    _infer_service_from_process,
-    _matches_search_glob,
-    _stream_read_file_slice,
-    _win_pid_to_image_map,
 )
 from .rest_routes import build_rest_routes
 from .security import (
-    ALWAYS_WRITE_PROTECTED_ROOT_FILES,
-    DENIED_DIR_NAMES,
-    DENIED_NAME_GLOBS,
-    DENIED_REL_SUBPATHS,
-    SAFE_SOURCE_CODE_EXTS,
-    SECRET_CONFIG_EXTS,
-    SECRET_CONFIG_GLOBS,
-    STANDARD_WRITE_PROTECTED_ROOT_FILES,
-    SUBDIR_GOVERNANCE_NAMES,
-    SUBDIR_GOVERNANCE_SUBPATHS,
-    WRITE_PROTECTED_ROOT_FILES,
-    BodyTooLargeError,
-    GatewayPermissionError,
     _SetupGateMiddleware,
-    _extract_bearer_token,
-    _is_link_or_junction,
-    _is_os_protected_system_path,
-    _normalize_ip,
-    _read_json_body,
-    _validate_raw_path_hygiene,
 )
-from .ui_bridge import _extract_local_ui_csrf, build_ui_bridge
+from .ui_bridge import build_ui_bridge
 
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_APP: Starlette | None = None
@@ -175,14 +79,11 @@ def create_app(
     rest_routes_list, mcp_handlers = build_rest_routes(ctx)
     ui_routes_list = build_ui_bridge(ctx)
 
-    mcp_oauth_routes = mcp_server.build_mcp_and_oauth_routes(
-        oauth_store=ctx.oauth_store,
-        oauth_enabled=ctx.oauth_enabled,
+    mcp_routes = mcp_server.build_mcp_routes(
         workspace_root=ctx.runtime.get_workspace_root(),
         public_url_configured=ctx.runtime.get_public_url(),
         bind_port=ctx.bind_port,
         trusted_proxy_hops=ctx.trusted_proxy_hops,
-        api_token=ctx.runtime.get_api_token,
         check_auth=functools.partial(security._check_auth, ctx),
         check_auth_async=functools.partial(security._check_auth_async, ctx),
         record_auth_failure=functools.partial(security._record_auth_failure, ctx),
@@ -236,7 +137,7 @@ def create_app(
                 await asyncio.to_thread(ctx.collab.close)
             ctx.flush_and_close_log_handles()
 
-    routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list]
+    routes = [*rest_routes_list, *mcp_routes, *ui_routes_list]
     starlette_app = Starlette(
         debug=False,
         routes=routes,
@@ -332,13 +233,11 @@ _LAZY_CTX_ATTRS: dict[str, str] = {
     "LOG_DIR": "log_dir",
     "BIN_DIR": "bin_dir",
     "JOBS_DB": "jobs_db",
-    "OAUTH_DB": "oauth_db",
     "MEMORY_DB": "memory_db",
     "COLLAB_DB": "collab_db",
     "AUDIT_LOG": "audit_log",
     "BIND_PORT": "bind_port",
     "RUNTIME": "runtime",
-    "OAUTH_STORE": "oauth_store",
     "NOTIFY_HUB": "notify_hub",
     "CHECKPOINTS": "checkpoints",
     "PROCS": "procs",
@@ -371,8 +270,6 @@ def __getattr__(name: str) -> Any:
         return _get_default_ctx().runtime.is_read_only()
     if name == "ALLOW_SHELL":
         return _get_default_ctx().runtime.is_allow_shell()
-    if name == "API_TOKEN":
-        return _get_default_ctx().runtime.get_api_token()
     if name.startswith("handle_"):
         _get_default_app()
         if name in _DEFAULT_HANDLERS:

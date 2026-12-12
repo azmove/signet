@@ -31,6 +31,12 @@ from signet import (
 )
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_post(
     app: Starlette,
     path: str,
@@ -41,7 +47,7 @@ async def _asgi_post(
     body = json.dumps(payload).encode("utf-8")
     raw_headers = [
         (b"host", b"127.0.0.1:8787"),
-        (b"authorization", f"Bearer {token}".encode("ascii")),
+        *[(k.lower().encode("ascii"), v.encode("ascii")) for k, v in sign_headers("POST", path, body).items()],
         (b"content-type", b"application/json"),
         (b"content-length", str(len(body)).encode("ascii")),
     ]
@@ -267,20 +273,17 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
     def test_job_status_non_stream_wait_sec_clamped_to_15s_and_sse_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tok = "tok_" + secrets.token_hex(24)
-            store = mcp_server.OAuthStore(Path(td) / "oauth.db", tok)
             seen_waits: list[float] = []
 
             async def _fake_jobs_get(req):
                 seen_waits.append(float(req.query_params.get("wait_sec", "0")))
                 return JSONResponse({"ok": True, "job": {"id": "j1", "status": "running"}})
 
-            routes = mcp_server.build_mcp_and_oauth_routes(
-                oauth_store=store,
+            routes = mcp_server.build_mcp_routes(
                 workspace_root=Path(td),
                 public_url_configured="",
                 bind_port=8787,
                 trusted_proxy_hops=1,
-                api_token=tok,
                 check_auth=lambda r: (True, None),
                 record_auth_failure=lambda ip: None,
                 is_ip_rate_limited=lambda ip: False,

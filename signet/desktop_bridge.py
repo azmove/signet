@@ -192,7 +192,7 @@ def _open_file_action(payload: dict[str, Any], path_validator: Callable[[str], A
         os.startfile(str(resolved))  # type: ignore[attr-defined]
     elif sys.platform == "darwin":
         subprocess.Popen(
-            ["open", str(resolved)],
+            [cfg.resolve_system_binary("open"), str(resolved)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

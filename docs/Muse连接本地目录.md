@@ -4,14 +4,14 @@
 
 Muse 云端通过 Tailscale 内网连接本机 Signet 的远程 MCP，从而访问指定目录。2026-12-10 起已关闭 Tailscale Funnel，改为 `tailscale serve`，只有加入同一 Tailscale 网络的设备能访问，公网无法访问。
 
-2026-12-12 起网关独立为 Signet 1.0.0（自己的仓库、名字和版本，运行不依赖上游）：鉴权从 OAuth 2.1 配对码换成 **Tailscale 身份 + Ed25519 请求签名**。网关用 `tailscale whois` 把调用方 IP 解析成节点，节点必须在白名单里，请求还必须带该节点私钥的签名。没有长期 token，也不用刷新。
+2026-12-12 起网关独立为 Signet 1.0.0（自己的仓库、名字和版本，运行不依赖上游）：鉴权是 **Tailscale 身份 + Ed25519 请求签名**，这是唯一的鉴权方式。网关用 `tailscale whois` 把调用方 IP 解析成节点，节点必须在白名单里，请求还必须带该节点私钥的签名。没有长期 token，也不用刷新。
 
 - 本地目录：`~/muse`
 - MCP 地址：`https://mac-studio.example.ts.net/mcp`（地址不变）
 - 本机管理界面：<http://127.0.0.1:8787/ui>
 - 当前权限：Power，可读写文件并执行命令。
 - 当前启动方式：开机自启（LaunchAgent `com.azmove.signet` 常驻监督，网关退出自动拉起）；换代码后手动重启要用 `signet restart`（见下）。
-- 运行中的网关：Signet 1.0.0，从仓库根目录 `uv tool install --force --reinstall .` 安装。独立项目，不依赖上游；代码源头是 GemBridge 0.9.7（MIT），致谢保留在 LICENSE。
+- 运行中的网关：Signet 1.0.0，从仓库根目录 `uv tool install --force --reinstall .` 安装。独立项目，不依赖上游（致谢见 README 末尾，许可证见 LICENSE）。
 - 白名单：`~/.signet/allowlist.json`，目前只有 Muse 虚拟机一台；改白名单不用重启，自动重载。
 
 Signet 提供命令行和本机 Web 控制台，不需要独立的 Mac 图形应用。
@@ -41,8 +41,6 @@ python3 scripts/signet-sign.py keygen <私钥文件>   # 打印公钥
 
 把公钥连同节点名、node_id 加进 `~/.signet/allowlist.json`。客户端每个请求带 `X-Signet-Node` / `X-Signet-Timestamp` / `X-Signet-Signature` 三个头，签名覆盖 `方法 + 路径 + 时间戳 + body 的 SHA-256`。
 
-过渡期（当前）：`signet.env` 里 OAuth 和 master token 还开着作兜底，Hark 还在走 OAuth。等 Hark 换上签名客户端后关掉，之后就只有签名一条路。
-
 完成后，让 Muse 列出工作目录中的文件，确认连接和权限正常。
 
 ## 关机后自动启动
@@ -67,7 +65,7 @@ launchctl list com.azmove.signet
 - 从公网连不上是正常的：Funnel 已关，只有 Tailscale 内网设备能访问。
 - Muse 无法访问文件时，检查服务是否运行、目录是否正确、节点在不在白名单、签名时间戳是否对时（60 秒窗口）。
 - `launchctl list com.azmove.signet` 应有 PID；如果没有，先看日志 `~/Library/Logs/signet.log`。注意网关 server 本身是脱离进程，换代码重启要用 `signet restart`。
-- 回滚到上游版：从 git 历史检出 `main` 分支的 `upstream/`（或 fetch `upstream` 远程）安装后用上游的 `gembridge restart`，具体命令见 README 回滚一节。
+- 回滚：检出上一个提交后重新安装重启，命令见 README 回滚一节。
 
 ## 安全提醒
 
@@ -77,4 +75,4 @@ launchctl list com.azmove.signet
 - 控制台只供本机访问；目录文件可能被发送给 Muse，请勿共享不希望其读取的内容。
 - 2026-12-10 安全审计：未发现后门、硬编码凭证或偷传数据。审计中提到的 `git -c` 配置注入经同日实测已证伪（子命令后的 `-c` 是子命令选项不是配置），没有打补丁。
 
-代码源头：[GemBridge](https://github.com/mingzi206-gh/GemBridge) 0.9.7（MIT），2026-12-12 重构鉴权并独立为 Signet，此后独立演进。本记录基于 2026-12-10 的 macOS 配置，2026-12-12 按 Signet 切流后的状态更新。
+本记录基于 2026-12-10 的 macOS 配置，2026-12-12 按 Signet 切流后的状态更新。

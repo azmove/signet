@@ -28,7 +28,7 @@ import stat
 from typing import Any, Callable
 import unicodedata
 import urllib.parse
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET  # untrusted OOXML/CLIXML: no entity expansion
 import zipfile
 
 DEFAULT_MAX_OUTPUT_CHARS = 32000
@@ -667,7 +667,7 @@ def _normalize_cell_value(
 
 
 def _parse_a1_coord(coord_raw: Any, field_name: str = "cell coordinate") -> tuple[int, int]:
-    openpyxl = _require_openpyxl()
+    _require_openpyxl()
     from openpyxl.utils.cell import coordinate_to_tuple
 
     coord = str(coord_raw or "").strip()

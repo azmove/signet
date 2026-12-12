@@ -25,6 +25,12 @@ from signet.server import create_app  # noqa: E402
 from signet.verify_and_compact import compact_command_output  # noqa: E402
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_call(
     app: Any,
     method: str,
@@ -34,10 +40,10 @@ async def _asgi_call(
     json_body: dict[str, Any] | None = None,
     query: str = "",
 ) -> tuple[int, dict[str, str], bytes]:
-    body = b""
+    body = json.dumps(json_body).encode("utf-8") if json_body is not None else b""
+    headers = translate_auth_headers(headers, method, path, body, query)
     hdrs = [(k.lower().encode("latin1"), v.encode("latin1")) for k, v in (headers or {}).items()]
     if json_body is not None:
-        body = json.dumps(json_body).encode("utf-8")
         if not any(k == b"content-type" for k, _ in hdrs):
             hdrs.append((b"content-type", b"application/json"))
         hdrs.append((b"content-length", str(len(body)).encode("latin1")))

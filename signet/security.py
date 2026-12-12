@@ -13,7 +13,6 @@ import asyncio
 import collections
 from dataclasses import dataclass
 import fnmatch
-import hmac
 import ipaddress
 import json
 import os
@@ -27,7 +26,6 @@ from starlette.responses import JSONResponse
 
 from . import config as cfg
 from . import ts_identity
-from .oauth_server import RESERVED_ALIASES
 from .context import (
     AUTH_GLOBAL_RECOVERY_MAX_PER_SEC,
     AUTH_MAX_FAILS,
@@ -53,7 +51,7 @@ class BodyTooLargeError(Exception):
 
 @dataclass(frozen=True)
 class CallerIdentity:
-    auth_kind: str  # "oauth" | "bearer" | "local_ui"
+    auth_kind: str  # "tailscale" | "local_ui" | "unknown"
     principal_id: str
     author: str
     client_id: str = ""
@@ -289,7 +287,7 @@ def _setup_required_response(ctx: GatewayContext) -> JSONResponse:
 
 
 class _SetupGateMiddleware:
-    """Pure-ASGI middleware returning 503 for /mcp, /oauth/authorize, /v1/*, /jobs* while setup_required is active."""
+    """Pure-ASGI middleware returning 503 for /mcp, /v1/*, /jobs* while setup_required is active."""
 
     def __init__(self, app: Any, *, ctx: GatewayContext) -> None:
         self.app = app
@@ -300,7 +298,6 @@ class _SetupGateMiddleware:
             path = str(scope.get("path") or "")
             if (
                 path == "/mcp"
-                or path == "/oauth/authorize"
                 or path.startswith("/v1/")
                 or path == "/jobs"
                 or path.startswith("/jobs/")
@@ -465,28 +462,6 @@ def _prune_auth_locked(ctx: GatewayContext, now: float, ip: str) -> collections.
     return dq
 
 
-def _is_valid_bearer(ctx: GatewayContext, tok: str) -> bool:
-    if not tok:
-        return False
-    cur_tok = ctx.runtime.get_api_token()
-    if getattr(ctx, "master_token_enabled", False) and cur_tok and hmac.compare_digest(tok, cur_tok):
-        return True
-    if not getattr(ctx, "oauth_enabled", False):
-        return False
-    return ctx.oauth_store.verify_access_token(tok)
-
-
-async def _is_valid_bearer_async(ctx: GatewayContext, tok: str) -> bool:
-    if not tok:
-        return False
-    cur_tok = ctx.runtime.get_api_token()
-    if getattr(ctx, "master_token_enabled", False) and cur_tok and hmac.compare_digest(tok, cur_tok):
-        return True
-    if not getattr(ctx, "oauth_enabled", False):
-        return False
-    return await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok)
-
-
 def _record_auth_failure(ctx: GatewayContext, ip: str) -> None:
     now = time.monotonic()
     with ctx.auth_lock:
@@ -506,13 +481,6 @@ def _is_ip_rate_limited(ctx: GatewayContext, ip: str) -> bool:
         return dq is not None and len(dq) >= AUTH_MAX_FAILS
 
 
-def _extract_bearer_token(auth_header: str) -> str:
-    s = (auth_header or "").strip()
-    if len(s) >= 7 and s[:6].lower() == "bearer" and s[6].isspace():
-        return s[7:].strip()
-    return ""
-
-
 def _is_loopback_ip(ip: str) -> bool:
     s = (ip or "").strip().lower()
     if s in ("127.0.0.1", "::1", "localhost"):
@@ -521,97 +489,6 @@ def _is_loopback_ip(ip: str) -> bool:
         return ipaddress.ip_address(s).is_loopback
     except ValueError:
         return False
-
-
-def _build_static_bearer_identity(request: Request, ip: str) -> CallerIdentity:
-    author = ""
-    hdr_raw = (request.headers.get("x-signet-client") or "").strip()
-    if hdr_raw and _SAFE_CLIENT_HDR_RE.match(hdr_raw) and hdr_raw.lower() not in RESERVED_ALIASES:
-        author = hdr_raw
-    if not author:
-        state = getattr(request, "state", None)
-        if state is not None:
-            sess_raw = str(
-                getattr(state, "mcp_session_client_name", "") or getattr(state, "mcp_client_name", "")
-            ).strip()
-            if sess_raw and _SAFE_CLIENT_HDR_RE.match(sess_raw) and sess_raw.lower() not in RESERVED_ALIASES:
-                author = sess_raw
-    if not author:
-        author = "local-bearer" if _is_loopback_ip(ip) else f"bearer-{ip}"
-    return CallerIdentity(
-        auth_kind="bearer",
-        principal_id=f"bearer:{author}",
-        author=author,
-        trust="agent",
-    )
-
-
-def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
-    family_id = str(info.get("family_id") or "").strip()
-    client_id = str(info.get("client_id") or "").strip()
-    principal_id = str(
-        info.get("principal_id") or (f"oauth:{family_id}" if family_id else f"oauth-client:{client_id}")
-    )
-    author = str(info.get("alias") or info.get("client_name") or "").strip() or "oauth-client"
-    if author.lower() in RESERVED_ALIASES:
-        suffix = family_id[4:8] if family_id.startswith("fam_") and len(family_id) >= 8 else (client_id[-4:] or "0000")
-        author = f"oauth-{suffix}"
-    return CallerIdentity(
-        auth_kind="oauth",
-        principal_id=principal_id,
-        author=author,
-        client_id=client_id,
-        family_id=family_id,
-        trust="agent",
-    )
-
-
-def _authenticate_bearer(ctx: GatewayContext, request: Request, tok: str, ip: str) -> CallerIdentity | None:
-    if not tok:
-        return None
-    cur_tok = ctx.runtime.get_api_token()
-    if getattr(ctx, "master_token_enabled", False) and cur_tok and hmac.compare_digest(tok, cur_tok):
-        return _build_static_bearer_identity(request, ip)
-    if not getattr(ctx, "oauth_enabled", False):
-        return None
-    resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
-    if callable(resolve_fn):
-        info = resolve_fn(tok)
-        if not info:
-            return None
-        return _identity_from_oauth_info(info)
-    if ctx.oauth_store.verify_access_token(tok):
-        return CallerIdentity(
-            auth_kind="oauth",
-            principal_id="oauth:unknown",
-            author="oauth-client",
-            trust="agent",
-        )
-    return None
-
-
-async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok: str, ip: str) -> CallerIdentity | None:
-    if not tok:
-        return None
-    cur_tok = ctx.runtime.get_api_token()
-    if getattr(ctx, "master_token_enabled", False) and cur_tok and hmac.compare_digest(tok, cur_tok):
-        return _build_static_bearer_identity(request, ip)
-    if not getattr(ctx, "oauth_enabled", False):
-        return None
-    resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
-    if callable(resolve_fn):
-        info = await asyncio.to_thread(resolve_fn, tok)
-        if not info:
-            return None
-        return _identity_from_oauth_info(info)
-    if await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok):
-        return CallerIdentity(
-            auth_kind="oauth",
-            principal_id="oauth:unknown",
-            author="oauth-client",
-            trust="agent",
-        )
-    return None
 
 
 def _attach_caller_identity(request: Request, identity: CallerIdentity) -> None:
@@ -626,8 +503,8 @@ def get_caller_identity(request: Request) -> CallerIdentity:
     if isinstance(ident, CallerIdentity):
         return ident
     return CallerIdentity(
-        auth_kind="bearer",
-        principal_id="bearer:unknown",
+        auth_kind="unknown",
+        principal_id="unknown",
         author="unknown",
         trust="agent",
     )
@@ -666,35 +543,43 @@ async def _authenticate_tailscale_async(ctx, method, path, headers, ip, body):
     )
 
 
+_SIGNING_HINT = (
+    "Sign the request with the node's Ed25519 key and send X-Signet-Node / "
+    "X-Signet-Timestamp / X-Signet-Signature headers; the signature covers "
+    "METHOD\\nPATH[?query]\\nTIMESTAMP\\nSHA256_HEX(body)."
+)
+
+
 def _deny_identity(ctx, request, ip, reason):
     """Record + audit + respond for a failed Tailscale-identity check."""
     _record_auth_failure(ctx, ip)
-    status = 401 if reason in ("missing_identity_headers", "identity_unavailable") else 403
+    if reason == "replay_cache_full":
+        # Fail-closed capacity guard tripped: not the caller's fault, and
+        # retrying after the 60s window drains the cache can succeed.
+        status = 503
+    elif reason in ("missing_identity_headers", "identity_unavailable"):
+        status = 401
+    else:
+        status = 403
     audit_event(ctx, ip, request.method, request.url.path, status, {"reason": f"tailscale_{reason}"})
     headers = {"WWW-Authenticate": "Signet-Tailscale"} if status == 401 else None
     return False, _error_json(
         ctx,
         status,
         "Tailscale identity authentication failed",
-        hint="Sign the request with the node Ed25519 key and send "
-        "X-Signet-Node / X-Signet-Timestamp / X-Signet-Signature headers.",
+        hint=_SIGNING_HINT,
         headers=headers,
     )
 
 
-async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
-    if ctx.runtime.is_setup_required():
-        return False, _setup_required_response(ctx)
-    ip = _client_ip(ctx, request)
+def _rate_limit_state(ctx: GatewayContext, ip: str, *, may_recover: bool) -> tuple[bool, bool]:
+    """Return (is_limited, can_recover) applying the throttled-recovery budget."""
     now = time.monotonic()
-    bearer_tok = _extract_bearer_token(request.headers.get("authorization", ""))
-    has_bearer = bool(bearer_tok)
-
     with ctx.auth_lock:
         dq = _prune_auth_locked(ctx, now, ip)
         is_limited = dq is not None and len(dq) >= AUTH_MAX_FAILS
         can_recover = False
-        if is_limited and has_bearer:
+        if is_limited and may_recover:
             last_rec = ctx.auth_recovery_last.get(ip, 0.0)
             if (
                 (now - last_rec) >= AUTH_RECOVERY_COOLDOWN_S
@@ -704,24 +589,35 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
                 ctx.auth_recovery_last.move_to_end(ip)
                 ctx.global_recovery_checks.append(now)
                 can_recover = True
+    return is_limited, can_recover
 
-    if is_limited:
-        if can_recover:
-            ident = await _authenticate_bearer_async(ctx, request, bearer_tok, ip)
-            if ident is not None:
-                _attach_caller_identity(request, ident)
-                with ctx.auth_lock:
-                    ctx.auth_fails.pop(ip, None)
-                    ctx.auth_recovery_last.pop(ip, None)
-                return True, None
-        audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
-        return False, _error_json(
-            ctx,
-            429,
-            "Too many failed auth attempts",
-            hint="Wait 2s and retry with a valid Authorization: Bearer <token> header.",
-            headers={"Retry-After": "2"},
-        )
+
+def _clear_auth_failures(ctx: GatewayContext, ip: str) -> None:
+    with ctx.auth_lock:
+        ctx.auth_fails.pop(ip, None)
+        ctx.auth_recovery_last.pop(ip, None)
+
+
+def _rate_limited_response(ctx: GatewayContext, request: Request, ip: str):
+    audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
+    return False, _error_json(
+        ctx,
+        429,
+        "Too many failed auth attempts",
+        hint="Wait 2s and retry with a validly signed request. " + _SIGNING_HINT,
+        headers={"Retry-After": "2"},
+    )
+
+
+async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
+    if ctx.runtime.is_setup_required():
+        return False, _setup_required_response(ctx)
+    ip = _client_ip(ctx, request)
+    has_identity = ts_identity.has_identity_headers(request.headers)
+    is_limited, can_recover = _rate_limit_state(ctx, ip, may_recover=has_identity)
+
+    if is_limited and not can_recover:
+        return _rate_limited_response(ctx, request, ip)
 
     # Internal sub-dispatches (built in-process by dispatch_internal) carry no
     # client signature, so they cannot pass the per-request check below. They
@@ -732,7 +628,7 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
     # independently: resolve the source IP with `tailscale whois` and require
     # the node to be allowlisted. Fail closed on whois failure or a
     # non-allowlisted node.
-    if getattr(ctx, "identity_auth_enabled", False) and request.scope.get("_orig_request") is not None:
+    if request.scope.get("_orig_request") is not None:
         allowlist = getattr(ctx, "ts_allowlist", None)
         if allowlist is None:
             return _deny_identity(ctx, request, ip, "identity_unavailable")
@@ -749,94 +645,47 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
                 ),
             )
             return True, None
-        # Whois check failed: fall through to the normal per-request checks
-        # below (signature, then bearer) instead of denying here, so internal
-        # dispatches carrying a forwarded Bearer token still authenticate.
-        # Fail-closed is preserved: the normal path denies when nothing works.
+        # Whois check failed: fall through to the signed-request check below
+        # instead of denying here. Fail-closed is preserved: that path denies
+        # when the signature does not verify.
 
-    if getattr(ctx, "identity_auth_enabled", False):
-        clen = (request.headers.get("content-length") or "").strip()
-        try:
-            if clen and int(clen) > ctx.max_request_body_bytes:
-                audit_event(ctx, ip, request.method, request.url.path, 413, {"reason": "body_too_large"})
-                return False, _error_json(ctx, 413, "Request body exceeds limit")
-        except ValueError:
-            pass
-        body = await request.body()
-        ident, reason = await _authenticate_tailscale_async(
-            ctx, request.method, _signed_path(request), dict(request.headers), ip, body
-        )
-        if ident is not None:
-            _attach_caller_identity(request, ident)
-            return True, None
-        if not getattr(ctx, "master_token_enabled", False) and not getattr(ctx, "oauth_enabled", False):
-            return _deny_identity(ctx, request, ip, reason)
-        # else: fall through to bearer (break-glass)
-
-    if has_bearer:
-        ident = await _authenticate_bearer_async(ctx, request, bearer_tok, ip)
-        if ident is not None:
-            _attach_caller_identity(request, ident)
-            return True, None
-
-    _record_auth_failure(ctx, ip)
-    audit_event(ctx, ip, request.method, request.url.path, 401, {"reason": "unauthorized"})
-    return False, _error_json(
-        ctx,
-        401,
-        "Unauthorized",
-        hint="Pass a valid Authorization: Bearer <SIGNET_TOKEN> header.",
-        headers={"WWW-Authenticate": "Bearer"},
+    clen = (request.headers.get("content-length") or "").strip()
+    try:
+        if clen and int(clen) > ctx.max_request_body_bytes:
+            audit_event(ctx, ip, request.method, request.url.path, 413, {"reason": "body_too_large"})
+            return False, _error_json(ctx, 413, "Request body exceeds limit")
+    except ValueError:
+        pass
+    body = await request.body()
+    ident, reason = await _authenticate_tailscale_async(
+        ctx, request.method, _signed_path(request), dict(request.headers), ip, body
     )
+    if ident is not None:
+        _attach_caller_identity(request, ident)
+        if is_limited:
+            _clear_auth_failures(ctx, ip)
+        return True, None
+    if is_limited:
+        return _rate_limited_response(ctx, request, ip)
+    return _deny_identity(ctx, request, ip, reason)
 
 
 def _check_auth(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
     if ctx.runtime.is_setup_required():
         return False, _setup_required_response(ctx)
     ip = _client_ip(ctx, request)
-    now = time.monotonic()
-    bearer_tok = _extract_bearer_token(request.headers.get("authorization", ""))
-    has_bearer = bool(bearer_tok)
+    has_identity = ts_identity.has_identity_headers(request.headers)
+    is_limited, can_recover = _rate_limit_state(ctx, ip, may_recover=has_identity)
 
-    with ctx.auth_lock:
-        dq = _prune_auth_locked(ctx, now, ip)
-        is_limited = dq is not None and len(dq) >= AUTH_MAX_FAILS
-        can_recover = False
-        if is_limited and has_bearer:
-            last_rec = ctx.auth_recovery_last.get(ip, 0.0)
-            if (
-                (now - last_rec) >= AUTH_RECOVERY_COOLDOWN_S
-                and len(ctx.global_recovery_checks) < AUTH_GLOBAL_RECOVERY_MAX_PER_SEC
-            ):
-                ctx.auth_recovery_last[ip] = now
-                ctx.auth_recovery_last.move_to_end(ip)
-                ctx.global_recovery_checks.append(now)
-                can_recover = True
-
-    if is_limited:
-        if can_recover:
-            ident = _authenticate_bearer(ctx, request, bearer_tok, ip)
-            if ident is not None:
-                _attach_caller_identity(request, ident)
-                with ctx.auth_lock:
-                    ctx.auth_fails.pop(ip, None)
-                    ctx.auth_recovery_last.pop(ip, None)
-                return True, None
-        audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
-        return False, _error_json(
-            ctx,
-            429,
-            "Too many failed auth attempts",
-            hint="Wait 2s and retry with a valid Authorization: Bearer <token> header.",
-            headers={"Retry-After": "2"},
-        )
+    if is_limited and not can_recover:
+        return _rate_limited_response(ctx, request, ip)
 
     # Internal sub-dispatches (built in-process by dispatch_internal): same
     # treatment as the async path above -- the scope marker `_orig_request`
     # is set only by server code and can never arrive from the network, so
     # re-verify the caller by resolving the source IP with `tailscale whois`
     # and requiring an allowlisted node. Fail closed otherwise.
-    if getattr(ctx, "identity_auth_enabled", False) and request.scope.get("_orig_request") is not None:
+    if request.scope.get("_orig_request") is not None:
         allowlist = getattr(ctx, "ts_allowlist", None)
         if allowlist is None:
             return _deny_identity(ctx, request, ip, "identity_unavailable")
@@ -853,42 +702,27 @@ def _check_auth(ctx: GatewayContext, request: Request) -> tuple[bool, JSONRespon
                 ),
             )
             return True, None
-        # Whois check failed: fall through to the normal per-request checks
-        # below instead of denying here (see the async path above).
+        # Whois check failed: fall through to the signed-request check below.
 
-    if getattr(ctx, "identity_auth_enabled", False):
-        # Sync path cannot read the request body, so signed requests with a
-        # body cannot be verified here; the live server always uses the
-        # async path. Bodiless requests (GET/HEAD/DELETE) are verified.
-        clen = (request.headers.get("content-length") or "").strip()
-        if request.method in ("GET", "HEAD", "DELETE") and clen in ("", "0"):
-            ident, reason = _authenticate_tailscale(
-                ctx, request.method, _signed_path(request), dict(request.headers), ip, b""
-            )
-            if ident is not None:
-                _attach_caller_identity(request, ident)
-                return True, None
-            if not getattr(ctx, "master_token_enabled", False) and not getattr(ctx, "oauth_enabled", False):
-                return _deny_identity(ctx, request, ip, reason)
-        elif not getattr(ctx, "master_token_enabled", False) and not getattr(ctx, "oauth_enabled", False):
-            return _deny_identity(ctx, request, ip, "sync_body_unavailable")
-        # else: fall through to bearer (break-glass)
-
-    if has_bearer:
-        ident = _authenticate_bearer(ctx, request, bearer_tok, ip)
+    # Sync path cannot read the request body, so signed requests with a body
+    # cannot be verified here; the live server always uses the async path.
+    # Bodiless requests (GET/HEAD/DELETE) are verified.
+    clen = (request.headers.get("content-length") or "").strip()
+    if request.method in ("GET", "HEAD", "DELETE") and clen in ("", "0"):
+        ident, reason = _authenticate_tailscale(
+            ctx, request.method, _signed_path(request), dict(request.headers), ip, b""
+        )
         if ident is not None:
             _attach_caller_identity(request, ident)
+            if is_limited:
+                _clear_auth_failures(ctx, ip)
             return True, None
-
-    _record_auth_failure(ctx, ip)
-    audit_event(ctx, ip, request.method, request.url.path, 401, {"reason": "unauthorized"})
-    return False, _error_json(
-        ctx,
-        401,
-        "Unauthorized",
-        hint="Pass a valid Authorization: Bearer <SIGNET_TOKEN> header.",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+        if is_limited:
+            return _rate_limited_response(ctx, request, ip)
+        return _deny_identity(ctx, request, ip, reason)
+    if is_limited:
+        return _rate_limited_response(ctx, request, ip)
+    return _deny_identity(ctx, request, ip, "sync_body_unavailable")
 
 
 async def _read_json_body(request: Request, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> dict[str, Any]:

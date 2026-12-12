@@ -21,6 +21,12 @@ from starlette.applications import Starlette
 from signet import context, exec_policy, office_ops, rest_routes, server
 
 
+
+try:
+    from tests import sign_headers, translate_auth_headers
+except ImportError:  # direct `python tests/test_x.py` runs
+    from __init__ import sign_headers, translate_auth_headers  # type: ignore[no-redef]
+
 async def _asgi_request(
     app: Starlette,
     method: str,
@@ -33,7 +39,8 @@ async def _asgi_request(
     body = json.dumps(payload).encode("utf-8") if payload is not None else b""
     headers = [(b"host", b"127.0.0.1:8787")]
     if token:
-        headers.append((b"authorization", f"Bearer {token}".encode("ascii")))
+        for _k, _v in sign_headers(method, path, body, query).items():
+            headers.append((_k.lower().encode("ascii"), _v.encode("ascii")))
     if payload is not None:
         headers.append((b"content-type", b"application/json"))
         headers.append((b"content-length", str(len(body)).encode("ascii")))

@@ -45,10 +45,7 @@ Once the user gives you `<USER_WORKSPACE>` and confirms their desired profile (`
    signet doctor
    signet doctor --live   # also probes configured permanent HTTPS endpoint
    ```
-3. **Generate a 2-minute one-time pairing code for OAuth 2.1 web clients** (recommended over pasting the master token):
-   ```bash
-   signet pair
-   ```
+3. **Allowlist each client node** (signing is the only authentication): on the client machine generate an Ed25519 keypair with `python3 scripts/signet-sign.py keygen <keyfile>`, then add its public key, node name, and node_id to the allowlist in `/ui` (Identity section) or `~/.signet/allowlist.json`. A plain HTTPS client without a node key cannot authenticate.
 4. **Optional background OS service** (Windows Task Scheduler, Linux `systemd --user`, macOS `launchd`; requires the persistent source install above, not an ephemeral `uvx` cache):
    ```bash
    signet service install
@@ -57,22 +54,21 @@ Once the user gives you `<USER_WORKSPACE>` and confirms their desired profile (`
 
 ### Source-Checkout Path (Contributors & Custom Templates)
 
-If working from a cloned repository and the user needs the full isolated security/E2E suite or the plain-REST Gemini Scheduled Task skill file (`~/.signet/generated/local-architect-skill.md`):
+If working from a cloned repository and the user needs the full test suite or the plain-REST Gemini Scheduled Task skill file (`~/.signet/generated/local-architect-skill.md`):
 ```bash
 pip install -r requirements.txt
 python init.py --non-interactive --workspace "<USER_WORKSPACE>"
-python verify.py --spawn-temp
+python -m pytest tests/ -q
 ```
 
 ## 3. Secret Hygiene (Hard Line)
 
-- **NEVER** read, print, or echo `SIGNET_TOKEN` from `~/.signet/signet.env` into chat logs.
+- **NEVER** read, print, or echo node private keys or other secrets from `~/.signet/` into chat logs.
 - Give the user their **Custom MCP URL** (`<PUBLIC_HTTPS_URL>/mcp`) and local console URL (`http://127.0.0.1:8787/ui`).
-- For OAuth 2.1 web clients (Gemini Web, Claude Web), prefer **2-minute one-time pairing codes** (`signet pair` or **Generate 2m Pairing Code** in `/ui`) so the master token never enters a browser form.
-- For Bearer clients (Cursor, Claude Code, Antigravity, VS Code), remind the user to copy `SIGNET_TOKEN` privately via `signet token` (clipboard only, never printed) or `/ui`.
-- If a token is ever exposed, instruct the user to run `signet rotate-token` and click **Revoke Sessions** in `/ui`.
+- There is no bearer token or pairing code: clients authenticate by signing each request with their node private key (`X-Signet-Node` / `X-Signet-Timestamp` / `X-Signet-Signature`). Web clients that cannot hold a node key cannot connect.
+- If a node private key is ever exposed, instruct the user to remove that node from the allowlist in `/ui`, remove the device from the tailnet, and re-key.
 
 ## 4. Switching Workspace or Security Profile Later
 
 - **Live hot-reload (no restart)**: open `http://127.0.0.1:8787/ui` to switch workspace folders, `@mount` directories, or security profiles (`power` / `standard` / `readonly`) immediately.
-- **CLI**: re-run `signet up --workspace "<NEW_WORKSPACE>"` (preserves the existing token and custom port).
+- **CLI**: re-run `signet up --workspace "<NEW_WORKSPACE>"` (preserves the allowlist and custom port).

@@ -11,15 +11,13 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [
-    { name = "mingzi206" },
+    { name = "azmove" },
 ]
 keywords = [
     "mcp",
     "model-context-protocol",
-    "gemini",
     "claude",
-    "oauth2",
-    "tailscale",
+        "tailscale",
     "ed25519",
     "signet",
     "ai-agent",
@@ -40,6 +38,7 @@ dependencies = [
     "starlette>=0.38.0,<1.0",
     "uvicorn>=0.30.0,<1.0",
     "cryptography>=42.0",
+    "defusedxml>=0.7.1",
 ]
 
 [project.optional-dependencies]
@@ -55,10 +54,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/mingzi206-gh/GemBridge"
-Repository = "https://github.com/mingzi206-gh/GemBridge"
-Issues = "https://github.com/mingzi206-gh/GemBridge/issues"
-Changelog = "https://github.com/mingzi206-gh/GemBridge/releases"
+Homepage = "https://github.com/azmove/signet"
+Repository = "https://github.com/azmove/signet"
+Issues = "https://github.com/azmove/signet/issues"
+Changelog = "https://github.com/azmove/signet/blob/main/CHANGELOG.md"
 
 [project.scripts]
 signet = "signet.cli:main"
