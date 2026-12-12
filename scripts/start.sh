@@ -1,45 +1,33 @@
 #!/bin/bash
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:$PATH"
-# 启动 Signet 内网版：网关 + Tailscale Serve（仅内网）
-# 网关用已安装的 Signet 构建（在仓库根目录 uv tool install --force --reinstall .），
-# 独立项目，不依赖 PyPI 或任何上游。
-# 本脚本由 launchd 常驻监督：网关已在跑时轮询等待，端口空了就拉起；
-# 网关退出后 launchd 会重新拉起本脚本。唯一入口是 launchd，
-# 双击 启动网关.command 会 kickstart launchd 任务，不要直接跑本脚本。
+# 手动拉起 Signet 网关：唯一监督者是 launchd，本脚本只负责把 LaunchAgent
+# 任务 bootstrap/kickstart 起来并等 /health，不再自己监督网关进程。
+# LaunchAgent 直接跑 ctl.py run（由 `signet service render` 生成 plist），
+# tailscale serve 的幂等发布在 ctl 启动时做（SIGNET_TAILSCALE_SERVE=1）。
 # 用法：./scripts/start.sh
 set -euo pipefail
-WORKSPACE="${WORKSPACE:-$HOME/muse}"
-SIGNET_BIN="${SIGNET_BIN:-$HOME/.local/bin/signet}"
-# Resolve tailscale to an absolute path once (SIGNET_TAILSCALE_BIN overrides);
-# the gateway does the same for `tailscale whois` auth checks.
-TAILSCALE_BIN="${SIGNET_TAILSCALE_BIN:-$(command -v tailscale || true)}"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin"
+LABEL="${SIGNET_SERVICE_LABEL:-com.azmove.signet}"
+DOMAIN="gui/$(id -u)"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+PORT="${SIGNET_PORT:-8787}"
 
-# 等 Tailscale 就绪再发布（开机自启时 tailscaled 可能还没起来）
-ensure_serve() {
-  for i in $(seq 1 60); do
-    if [ -n "$TAILSCALE_BIN" ] && "$TAILSCALE_BIN" status >/dev/null 2>&1; then
-      break
-    fi
-    sleep 1
-  done
-  # serve 配置跨重启保留；发布失败只警告，不挡网关启动
-  if [ -n "$TAILSCALE_BIN" ]; then "$TAILSCALE_BIN" serve --bg --https=443 http://127.0.0.1:8787; else false; fi || echo "警告：tailscale serve 发布失败，网关继续启动，稍后手动检查 serve status"
-}
+if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+  launchctl kickstart "$DOMAIN/$LABEL"
+else
+  if [ ! -f "$PLIST" ]; then
+    echo "找不到 $PLIST，先运行 signet service install 生成 LaunchAgent。" >&2
+    exit 1
+  fi
+  launchctl bootstrap "$DOMAIN" "$PLIST"
+fi
 
-signet_up() {
-  curl -sk -o /dev/null "http://127.0.0.1:8787/health" 2>/dev/null
-}
-
-ensure_serve
-
-# 网关已在跑（比如旧进程还没退）就轮询等待，绝不直接 exit 0，
-# 否则 launchd 会认为任务完成而不重启
-while signet_up; do
-  echo "网关已在运行：http://127.0.0.1:8787，等待其退出后接管..."
-  sleep 10
+for _ in $(seq 1 40); do
+  if curl -sk -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then
+    echo "网关已启动：http://127.0.0.1:$PORT/health（launchd 任务 $LABEL）"
+    echo "内网地址：见 tailscale serve status（路径 /mcp）"
+    exit 0
+  fi
+  sleep 0.5
 done
-
-echo "启动网关（--tunnel none，不开 Funnel；代码来自已安装的 Signet 构建）..."
-ensure_serve
-echo "内网地址：见 tailscale serve status（路径 /mcp）"
-exec "$SIGNET_BIN" up --workspace "$WORKSPACE" --tunnel none
+echo "警告：20 秒内 /health 未响应，看日志 ~/Library/Logs/signet.log" >&2
+exit 1

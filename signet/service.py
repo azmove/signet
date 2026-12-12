@@ -194,7 +194,9 @@ def render_launchd_plist(
     python_exe: str | None = None,
     ctl_script: Path | None = None,
     generated_path: Path | None = None,
+    log_path: Path | None = None,
 ) -> str:
+    """LaunchAgent that runs ctl.py directly: launchd is the only supervisor."""
     label = _launchd_label(task_name)
     home_res = home_dir.expanduser().resolve()
     home_str = _reject_control_chars("--home", str(home_res))
@@ -202,6 +204,24 @@ def render_launchd_plist(
     ctl_py = _reject_control_chars("ctl_script", str((ctl_script or _get_ctl_script()).resolve()))
     plist_name = f"{label}.plist"
     src_hint = str(generated_path) if generated_path else f"~/Library/LaunchAgents/{plist_name}"
+    # launchd starts jobs with a minimal PATH; ctl/server need the same
+    # tools an interactive shell has (tailscale for whois/serve, uv, rg).
+    user_home = Path.home()
+    path_env = ":".join(
+        [
+            str(user_home / ".local" / "bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Applications/Tailscale.app/Contents/MacOS",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+    )
+    log_str = _reject_control_chars(
+        "log_path", str((log_path or (user_home / "Library" / "Logs" / "signet.log")).expanduser())
+    )
     return "\n".join(
         [
             '<?xml version="1.0" encoding="UTF-8"?>',
@@ -224,14 +244,23 @@ def render_launchd_plist(
             "  </array>",
             "  <key>WorkingDirectory</key>",
             f"  <string>{xml_escape(home_str)}</string>",
+            "  <key>EnvironmentVariables</key>",
+            "  <dict>",
+            "    <key>PATH</key>",
+            f"    <string>{xml_escape(path_env)}</string>",
+            "    <key>SIGNET_SERVICE_LABEL</key>",
+            f"    <string>{xml_escape(label)}</string>",
+            "  </dict>",
             "  <key>RunAtLoad</key>",
             "  <true/>",
             "  <key>KeepAlive</key>",
             "  <true/>",
+            "  <key>ThrottleInterval</key>",
+            "  <integer>10</integer>",
             "  <key>StandardOutPath</key>",
-            f"  <string>{xml_escape(str(home_res / 'logs' / 'launchd_stdout.log'))}</string>",
+            f"  <string>{xml_escape(log_str)}</string>",
             "  <key>StandardErrorPath</key>",
-            f"  <string>{xml_escape(str(home_res / 'logs' / 'launchd_stderr.log'))}</string>",
+            f"  <string>{xml_escape(log_str)}</string>",
             "</dict>",
             "</plist>",
             "",
@@ -434,6 +463,7 @@ def install_launchd_service(
             f"[DRY-RUN] Would write {plist_path} and run: launchctl bootstrap {domain} {plist_path}",
         )
     (home_dir.expanduser().resolve() / "logs").mkdir(parents=True, exist_ok=True)
+    (Path.home() / "Library" / "Logs").mkdir(parents=True, exist_ok=True)
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     plist_path.write_text(plist_text, encoding="utf-8", newline="\n")
     launchctl = shutil.which("launchctl")

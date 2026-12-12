@@ -10,7 +10,7 @@ Muse 云端通过 Tailscale 内网连接本机 Signet 的远程 MCP，从而访�
 - MCP 地址：`https://mac-studio.example.ts.net/mcp`（地址不变）
 - 本机管理界面：<http://127.0.0.1:8787/ui>
 - 当前权限：Power，可读写文件并执行命令。
-- 当前启动方式：开机自启（LaunchAgent `com.azmove.signet` 常驻监督，网关退出自动拉起）；换代码后手动重启要用 `signet restart`（见下）。
+- 当前启动方式：开机自启，launchd 是唯一监督者（LaunchAgent `com.azmove.signet` 直接运行 `ctl.py run --home ~/.signet`，网关退出自动拉起）；换代码后手动重启用 `signet restart`（见下）。
 - 运行中的网关：Signet 1.0.0，从仓库根目录 `uv tool install --force --reinstall .` 安装。独立项目，不依赖上游（致谢见 README 末尾，许可证见 LICENSE）。
 - 白名单：`~/.signet/allowlist.json`，目前只有 Muse 虚拟机一台；改白名单不用重启，自动重载。
 
@@ -25,13 +25,13 @@ cd ~/muse/signet
 uv tool install --force --reinstall .
 ```
 
-启动由 LaunchAgent 接管，不用手动跑命令。手动重启（内网模式，不开 Funnel）：
+启动由 LaunchAgent 接管（直接运行 ctl，不经监督脚本），不用手动跑命令。手动重启（内网模式，不开 Funnel）：
 
 ```bash
 signet restart
 ```
 
-注意不要用 `launchctl kickstart` 重启换代码：网关的 ctl + server 是两个脱离 LaunchAgent 的进程，kickstart 只重启 `start.sh` 监督脚本，杀不掉正在跑的 server。双击 `~/muse` 根目录的 `启动网关.command` 走的也是 kickstart，只适合网关没起来时拉起。`tailscale serve` 的配置重启后还在，不用每次重复设置；只要网关以 `--tunnel none` 启动即可。不要用 `--tunnel funnel`，也不要用默认的 auto（Funnel 失效时 auto 可能悄悄改走公网 Cloudflare 隧道）。
+`signet restart` 识别 launchd 托管后走 `launchctl kickstart -k`，`signet stop` 走 `launchctl bootout`，不会再产生游离 ctl；ctl 本身用 flock 单实例锁兜底。`tailscale serve` 的配置重启后还在，ctl 启动时会按 `SIGNET_TAILSCALE_SERVE=1` 幂等确认一次。不要用 `--tunnel funnel`，也不要用默认的 auto（Funnel 失效时 auto 可能悄悄改走公网 Cloudflare 隧道）。
 
 新机器首次连接：先在该机器上生成 Ed25519 密钥对（私钥留本机 0600），把公钥登记到 Mac 的白名单：
 
@@ -45,7 +45,7 @@ python3 scripts/signet-sign.py keygen <私钥文件>   # 打印公钥
 
 ## 关机后自动启动
 
-重新开机并连接 Tailscale 后，LaunchAgent 会自动拉起网关（登录后运行 `scripts/start.sh`，等 Tailscale 就绪后发布内网）。不用手动操作；如果网关没起来，先确认 Tailscale 已登录，再双击 `启动网关.command`。停止网关用 `scripts/stop.sh`（它会先停 launchd 任务，防止自动拉起）。
+重新开机并连接 Tailscale 后，LaunchAgent 会自动拉起网关（登录后直接运行 ctl，ctl 等 Tailscale 就绪后幂等确认内网发布）。不用手动操作；如果网关没起来，先确认 Tailscale 已登录，再双击 `启动网关.command` 或跑 `scripts/start.sh`。停止网关用 `scripts/stop.sh` 或 `signet stop`（bootout launchd 任务，防止自动拉起）。
 
 Mac 需要保持开机和联网。如果 `tailscale serve` 的配置丢了，重新运行 `tailscale serve --bg --https=443 http://127.0.0.1:8787` 即可。
 
@@ -64,7 +64,7 @@ launchctl list com.azmove.signet
 - 签名不对、白名单外节点返回 HTTP 403，没带签名头返回 401；审计日志在 `~/.signet/logs/signet_audit.jsonl`，记了来源 IP 和拒绝原因（`tailscale_*`）。
 - 从公网连不上是正常的：Funnel 已关，只有 Tailscale 内网设备能访问。
 - Muse 无法访问文件时，检查服务是否运行、目录是否正确、节点在不在白名单、签名时间戳是否对时（60 秒窗口）。
-- `launchctl list com.azmove.signet` 应有 PID；如果没有，先看日志 `~/Library/Logs/signet.log`。注意网关 server 本身是脱离进程，换代码重启要用 `signet restart`。
+- `launchctl list com.azmove.signet` 应有 PID，且该 PID 就是 ctl（`signet status` 会显示 supervisor 为 launchd）；如果没有，先看日志 `~/Library/Logs/signet.log`。换代码重启用 `signet restart`。
 - 回滚：检出上一个提交后重新安装重启，命令见 README 回滚一节。
 
 ## 安全提醒

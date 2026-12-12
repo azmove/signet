@@ -424,29 +424,12 @@ def _cleanup_pid_file(pid_file: Path | None, *, expected_server_pid: int | None)
         sup_pid = int(data.get("supervisor_pid") or 0)
         if sup_pid and sup_pid != os.getpid():
             return
-        # Last-writer race: if cli_up wrote the file after ctl, supervisor_pid
-        # is ours, but the gateway still runs under ctl. Never delete the pid
-        # file while the recorded server is alive.
-        srv_pid = int(data.get("server_pid") or 0)
-        if srv_pid > 0:
-            try:
-                os.kill(srv_pid, 0)
-                return
-            except ProcessLookupError:
-                pass
-            except (PermissionError, OSError):
-                return
-        # Dual-spawn race: `signet restart` spawns ctl directly while the
-        # launchd start.sh loop also runs `signet up`; the loser overwrites
-        # the pid file with its own dead child, then cleanup would delete
-        # the winner's pid file. If the gateway answers health, it is
-        # running under someone - never delete its pid file.
-        try:
-            port = int(data.get("port") or 8787)
-        except (TypeError, ValueError):
-            port = 8787
-        if _probe_port_state(port) == "signet":
-            return
+        # Single-supervisor model: ctl holds state/signet.lock and launchd
+        # (or one detached ctl) is the only supervisor, so cli_up can no
+        # longer race a second supervisor for this file. The pid file is
+        # informational; the two guards above (expected server, supervisor
+        # mismatch) are enough. The old server-alive and /health probe
+        # layers treated dual-supervisor symptoms and are gone.
     except Exception:
         # Torn/partial read (concurrent non-atomic writer) or unreadable file:
         # never delete on uncertainty, or a healthy gateway loses its pid file.

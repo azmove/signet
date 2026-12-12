@@ -21,10 +21,12 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -39,6 +41,9 @@ else:
     from . import config as cfg
 
 IS_WIN = sys.platform == "win32"
+IS_DARWIN = sys.platform == "darwin"
+DEFAULT_SERVICE_LABEL = "com.azmove.signet"
+_SERVICE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 STDERR_MAX_BYTES = 2 * 1024 * 1024
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -198,7 +203,7 @@ def _acquire_singleton(ctx: CtlContext):
     import fcntl
 
     ctx.state_dir.mkdir(parents=True, exist_ok=True)
-    lock_f = (ctx.state_dir / f"signet_{ctx.bind_port}.lock").open("a+", encoding="utf-8")
+    lock_f = (ctx.state_dir / "signet.lock").open("a+", encoding="utf-8")
     try:
         fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return lock_f
@@ -220,7 +225,7 @@ def _release_singleton(handle) -> None:
 
 
 def _is_singleton_held(ctx: CtlContext) -> bool:
-    if not IS_WIN and not (ctx.state_dir / f"signet_{ctx.bind_port}.lock").exists():
+    if not IS_WIN and not (ctx.state_dir / "signet.lock").exists():
         return False
     probe = _acquire_singleton(ctx)
     if probe is None:
@@ -600,8 +605,11 @@ def run_forever(ctx: CtlContext) -> None:
         raise FileNotFoundError(f"Missing {ctx.env_file}. Run `signet up` first.")
     lock = _acquire_singleton(ctx)
     if not lock:
-        lg.warning("Another Signet instance is already running on port %d; exiting.", ctx.bind_port)
+        msg = f"Another Signet ctl already holds {ctx.state_dir / 'signet.lock'} (port {ctx.bind_port}); exiting."
+        lg.warning(msg)
+        print(f"[ERROR] {msg}", file=sys.stderr)
         sys.exit(0)
+    _ensure_tailscale_serve(ctx, lg)
 
     h_job = _create_win_job(lg)
     failures = 0
@@ -675,6 +683,151 @@ def run_forever(ctx: CtlContext) -> None:
         _release_singleton(lock)
 
 
+def _service_label(ctx: CtlContext) -> str:
+    """LaunchAgent label: SIGNET_SERVICE_LABEL (env, then signet.env) or default."""
+    raw = os.environ.get("SIGNET_SERVICE_LABEL", "").strip()
+    if not raw:
+        raw = cfg.parse_env_file(ctx.env_file).get("SIGNET_SERVICE_LABEL", "").strip()
+    if raw and _SERVICE_LABEL_RE.fullmatch(raw):
+        return raw
+    return DEFAULT_SERVICE_LABEL
+
+
+def _launchctl_bin() -> str | None:
+    found = shutil.which("launchctl")
+    if found:
+        return found
+    return "/bin/launchctl" if os.path.isfile("/bin/launchctl") else None
+
+
+def _launchd_target(label: str) -> str:
+    uid = getattr(os, "getuid", lambda: 501)()
+    return f"gui/{uid}/{label}"
+
+
+def _read_pid_info(ctx: CtlContext) -> dict:
+    try:
+        data = json.loads(ctx.pid_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _launchd_job_pid(ctx: CtlContext) -> int | None:
+    """PID of the loaded LaunchAgent job, or None if not loaded / not macOS."""
+    if not IS_DARWIN:
+        return None
+    launchctl = _launchctl_bin()
+    if not launchctl:
+        return None
+    try:
+        proc = subprocess.run(
+            [launchctl, "print", _launchd_target(_service_label(ctx))],
+            capture_output=True, text=True, timeout=5,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    m = re.search(r"^\s*pid\s*=\s*(\d+)\s*$", proc.stdout or "", re.MULTILINE)
+    return int(m.group(1)) if m else 0
+
+
+def _launchd_managed(ctx: CtlContext) -> bool:
+    """True only when launchd supervises THIS gateway's ctl directly.
+
+    The loaded job's PID must be the ctl recorded in the pid file (or a
+    verified ctl.py process when the pid file is missing). A legacy job
+    running a wrapper script while a detached ctl supervises the gateway
+    does NOT count: stop/restart then keep the direct behavior instead of
+    kickstarting the wrapper and leaving the real gateway untouched.
+    """
+    job_pid = _launchd_job_pid(ctx)
+    if not job_pid:
+        return False
+    sup_pid = int(_read_pid_info(ctx).get("supervisor_pid") or 0)
+    if sup_pid:
+        return job_pid == sup_pid
+    return _pid_is_signet(job_pid, "ctl.py")
+
+
+def _launchd_stop(ctx: CtlContext) -> None:
+    launchctl = _launchctl_bin()
+    target = _launchd_target(_service_label(ctx))
+    proc = subprocess.run([launchctl, "bootout", target], capture_output=True, text=True, timeout=15)
+    if proc.returncode != 0:
+        print(f"[ERROR] launchctl bootout {target} failed: {(proc.stderr or proc.stdout).strip()[:250]}", file=sys.stderr)
+        sys.exit(1)
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and _http_code(ctx.local_health, timeout=1.0) == 200:
+        time.sleep(0.3)
+    print(f"[STOP] Signet stopped (launchd job {target} booted out).")
+
+
+def _launchd_restart(ctx: CtlContext) -> None:
+    launchctl = _launchctl_bin()
+    target = _launchd_target(_service_label(ctx))
+    old_sup = int(_read_pid_info(ctx).get("supervisor_pid") or 0)
+    proc = subprocess.run([launchctl, "kickstart", "-k", target], capture_output=True, text=True, timeout=15)
+    if proc.returncode != 0:
+        print(f"[ERROR] launchctl kickstart -k {target} failed: {(proc.stderr or proc.stdout).strip()[:250]}", file=sys.stderr)
+        sys.exit(1)
+    # Wait for the NEW ctl (supervisor pid changes) plus a healthy gateway,
+    # so a still-answering old gateway cannot fake success.
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        new_sup = int(_read_pid_info(ctx).get("supervisor_pid") or 0)
+        if new_sup and new_sup != old_sup and _http_code(ctx.local_health, timeout=1.0) == 200:
+            print(f"[RESTART] Signet is healthy ({ctx.local_health}, launchd {target}).")
+            return
+        time.sleep(0.3)
+    print(f"[WARN] Signet kickstarted via launchd but {ctx.local_health} did not return 200 with a new supervisor within 20s; check {ctx.stderr_log}.", file=sys.stderr)
+    sys.exit(1)
+
+
+def _ensure_tailscale_serve(ctx: CtlContext, lg: logging.Logger) -> None:
+    """Idempotently publish the gateway via `tailscale serve` (opt-in).
+
+    Serve config persists across restarts, so this only repairs a lost
+    config. Gated by SIGNET_TAILSCALE_SERVE=1 in signet.env: instances
+    that never opted in (tests, extra homes) must not touch the shared
+    tailnet serve mapping. Non-fatal: runs in a daemon thread retrying
+    while tailscaled comes up at boot; the gateway starts regardless.
+    """
+    env_map = cfg.parse_env_file(ctx.env_file)
+    flag = os.environ.get("SIGNET_TAILSCALE_SERVE", env_map.get("SIGNET_TAILSCALE_SERVE", ""))
+    if flag.strip().lower() not in ("1", "true", "yes", "on"):
+        return
+    https_port = os.environ.get("SIGNET_TAILSCALE_SERVE_PORT", env_map.get("SIGNET_TAILSCALE_SERVE_PORT", "443")).strip() or "443"
+    override = os.environ.get("SIGNET_TAILSCALE_BIN", "").strip()
+    binary = override if (override and os.path.isabs(override)) else (shutil.which("tailscale") or "")
+    if not binary or not os.access(binary, os.X_OK):
+        lg.warning("SIGNET_TAILSCALE_SERVE=1 but no usable tailscale binary; serve not ensured.")
+        return
+
+    def _publish() -> None:
+        for _ in range(12):
+            try:
+                status = subprocess.run([binary, "status"], capture_output=True, text=True, timeout=10)
+                if status.returncode == 0:
+                    proc = subprocess.run(
+                        [binary, "serve", "--bg", f"--https={https_port}", f"http://127.0.0.1:{ctx.bind_port}"],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    if proc.returncode == 0:
+                        lg.info("tailscale serve ensured: https=%s -> 127.0.0.1:%d", https_port, ctx.bind_port)
+                    else:
+                        lg.warning("tailscale serve failed (config may already persist): %s", (proc.stderr or proc.stdout).strip()[:200])
+                    return
+            except Exception as exc:
+                lg.warning("tailscale serve ensure error: %s", exc)
+                return
+            time.sleep(5)
+        lg.warning("tailscale not ready after 60s; serve config left as-is.")
+
+    threading.Thread(target=_publish, name="signet-serve-ensure", daemon=True).start()
+
+
 def _discover_signet_pids() -> tuple[list[int], list[int]]:
     """Find (supervisor, server) PIDs by verified command line (POSIX pgrep)."""
     sup: list[int] = []
@@ -702,6 +855,9 @@ def _discover_signet_pids() -> tuple[list[int], list[int]]:
 
 
 def stop(ctx: CtlContext) -> None:
+    if _launchd_managed(ctx):
+        _launchd_stop(ctx)
+        return
     singleton_held = _is_singleton_held(ctx)
     if not ctx.pid_file.exists():
         code = _http_code(ctx.local_health)
@@ -768,7 +924,14 @@ def stop(ctx: CtlContext) -> None:
 
 
 def restart(ctx: CtlContext) -> None:
-    """Stop any running supervisor/gateway and launch a fresh detached supervisor."""
+    """Restart the gateway under its single supervisor.
+
+    launchd-managed: kickstart the job (never spawn a detached ctl).
+    Otherwise: stop, then launch a fresh detached supervisor.
+    """
+    if _launchd_managed(ctx):
+        _launchd_restart(ctx)
+        return
     stop(ctx)
     cmd = [sys.executable, str(Path(__file__).resolve()), "run", "--home", str(ctx.home_dir)]
     kwargs: dict[str, object] = {
@@ -804,6 +967,9 @@ def status(ctx: CtlContext) -> None:
     print(f"env_file      : {ctx.env_file}")
     print(f"pid_info      : {pid_info or 'NONE'}")
     print(f"local /health : {code} ({ctx.local_health})")
+    if IS_DARWIN:
+        managed = _launchd_managed(ctx)
+        print(f"supervisor    : {'launchd ' + _launchd_target(_service_label(ctx)) if managed else 'direct (not launchd-managed)'}")
     print(f"stderr_log    : {ctx.stderr_log}")
     if code != 200 and ctx.stderr_log.is_file():
         tail = _tail_lines(ctx.stderr_log, max_lines=5)

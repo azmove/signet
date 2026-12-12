@@ -64,7 +64,7 @@
 - 文件读取单次最多 800 行、单个文件 10 MiB，写入最多 2 MiB。
 - 同步命令最多 30 秒，异步任务最多 600 秒，最多 3 个并发任务、20 个排队任务。
 - Mac Studio 需开机且 Tailscale 在线才能访问；Muse 经 Tailscale 内网隧道连接。
-- 网关由 launchd 托管（任务 `com.azmove.signet`），重启用 `启动网关.command` 或 `launchctl kickstart`；不要手动再起一个 `signet up`（端口会被占，launchd 也会接管）。
+- 网关由 launchd 唯一托管（任务 `com.azmove.signet` 直接运行 ctl），重启用 `signet restart`（内部走 `launchctl kickstart -k`）；不要手动再起一个 `signet up` 或游离 ctl（单实例锁会拒绝第二个 ctl）。
 - 重启网关请用 `--tunnel none`，不要用 `--tunnel funnel` 或默认 auto（auto 在 Funnel 失效时可能悄悄改走公网 Cloudflare 隧道）。
 
 ## 安全说明（2026-12-10 审计）

@@ -30,9 +30,9 @@ uv tool install --force --reinstall .
 
 注意必须带 `--reinstall`：版本号和路径不变时 uv 会复用缓存的旧包，代码改动装不进去。**不要用 `uv tool upgrade signet`**，PyPI 上的 signet 是无关的包。
 
-启动由 LaunchAgent 接管（`com.azmove.signet`，登录后自动跑 `scripts/start.sh`，`KeepAlive=true`）。`start.sh` 先确认内网发布（`tailscale serve` 把 `127.0.0.1:8787` 发布到 `https://mac-studio.example.ts.net`），网关已在跑时轮询等待，端口空了就用已安装的 `signet` 拉起网关（`--tunnel none`，不开 Funnel）。不要直接跑 `start.sh`，除非排错。
+启动由 LaunchAgent 接管，且 launchd 是**唯一监督者**：`com.azmove.signet` 登录后直接运行 `ctl.py run --home ~/.signet`（`KeepAlive=true`，plist 由 `signet service render` 生成，带 PATH、日志路径和 `ThrottleInterval`）。ctl 启动时按 `signet.env` 里的 `SIGNET_TAILSCALE_SERVE=1` 幂等确认内网发布（`tailscale serve` 把 `127.0.0.1:8787` 发布到 `https://mac-studio.example.ts.net`，配置跨重启保留，失败只警告不挡启动）。ctl 用 `~/.signet/state/signet.lock` 的 flock 保证单实例，第二个 ctl 会立即退出。
 
-**手动重启网关用 `signet restart`**，不要用 `launchctl kickstart`：网关的 ctl + server 是两个脱离 LaunchAgent 的进程，kickstart 只重启 `start.sh` 监督脚本，杀不掉正在跑的 server，新代码不会生效。双击 `~/muse` 根目录的 `启动网关.command`（不在仓库里）走的也是 kickstart，只适合网关没起来时拉起，不适合换代码后重启。
+**手动重启网关用 `signet restart`**：它识别 launchd 托管后走 `launchctl kickstart -k` 重启任务本身，绝不再拉起游离的 ctl；`signet stop` 对应走 `launchctl bootout`。标签可由 `signet.env` 的 `SIGNET_SERVICE_LABEL` 指定（默认 `com.azmove.signet`）。`scripts/start.sh` 只是手动把 LaunchAgent 任务拉起并等 `/health`，不再自己监督网关。
 
 ## 配置
 
@@ -63,8 +63,8 @@ python3 scripts/signet-sign.py pubkey <私钥文件>   # 查看已有私钥的�
 
 - `signet/` — 网关代码；`signet/ts_identity.py` 是身份鉴权，`signet/security.py` 是鉴权入口，`signet/server.py` 是服务进程
 - `scripts/signet-sign.py` — 客户端签名工具（生成密钥、签名发请求）
-- `scripts/start.sh` — launchd 监督脚本（网关 + 内网 serve）
-- `scripts/stop.sh` — 停止网关（先停 launchd 任务，保留 serve 配置）
+- `scripts/start.sh` — 手动拉起 LaunchAgent 任务并等 `/health`（监督者只有 launchd）
+- `scripts/stop.sh` — bootout LaunchAgent 任务停止网关（保留 serve 配置）
 - `allowlist.json.example` — 白名单格式示例
 - `tests/` — 测试（`tests/test_ts_identity.py` 是身份鉴权的）
 - `docs/Muse连接本地目录.md` — 连接、启动、排错完整说明
