@@ -95,6 +95,9 @@ Signet 是独立项目：自己的仓库、名字、版本和鉴权体系，运�
 - [`uv`](https://docs.astral.sh/uv/)
 - 已登录的 [Tailscale](https://tailscale.com)
 
+> [!NOTE]
+> **平台支持：** Signet 目前只在 macOS 上测试通过，Linux 和 Windows 尚未测试。欢迎在其他平台测试，跑通后提交 Pull Request。
+
 ## 安装
 
 在仓库根目录安装（会带上 `cryptography` 依赖）：

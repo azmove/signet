@@ -95,6 +95,9 @@ Internal tool calls (for example, `workspace_spec` calling `GET /v1/spec`) carry
 - [`uv`](https://docs.astral.sh/uv/)
 - [Tailscale](https://tailscale.com), logged in
 
+> [!NOTE]
+> **Platform support:** Signet has been tested on macOS only. Linux and Windows have not been tested yet — if you get it running on another platform, pull requests are welcome.
+
 ## Installation
 
 Install from the repository root (this pulls in the `cryptography` dependency):
