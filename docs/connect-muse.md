@@ -1,57 +1,57 @@
-# Muse 连接 Mac 本地目录
+# Connecting Muse to a Local Mac Directory
 
-中文 | [English](connect-muse.en.md)
+**English** | [简体中文](connect-muse.zh-CN.md)
 
-## 连接方案
+## How it connects
 
-Muse 云端通过 Tailscale 内网连接本机 Signet 的远程 MCP，从而访问指定目录。2026-12-10 起已关闭 Tailscale Funnel，改为 `tailscale serve`，只有加入同一 Tailscale 网络的设备能访问，公网无法访问。
+Muse (in the cloud) reaches the remote MCP of the local Signet gateway over the Tailscale tailnet, and through it a chosen directory on the Mac. Since 2026-12-10 Tailscale Funnel is off and `tailscale serve` is used instead: only devices on the same tailnet can reach the gateway; it is not reachable from the public internet.
 
-2026-12-12 起网关独立为 Signet 1.0.0（自己的仓库、名字和版本，运行不依赖上游）：鉴权是 **Tailscale 身份 + Ed25519 请求签名**，这是唯一的鉴权方式。网关用 `tailscale whois` 把调用方 IP 解析成节点，节点必须在白名单里，请求还必须带该节点私钥的签名。没有长期 token，也不用刷新。
+Since 2026-12-12 the gateway is the standalone Signet 1.0.0 (its own repository, name and version; it does not depend on upstream at runtime). Authentication is **Tailscale identity + Ed25519 request signatures**, and this is the only authentication method. The gateway uses `tailscale whois` to map the caller's IP to a node, the node must be on the allowlist, and every request must carry a signature made with that node's private key. There is no long-lived token and nothing to refresh.
 
-- 本地目录：`~/muse`
-- MCP 地址：`https://mac-studio.example.ts.net/mcp`（地址不变）
-- 本机管理界面：<http://127.0.0.1:8787/ui>
-- 当前权限：Power，可读写文件并执行命令。
-- 当前启动方式：开机自启，launchd 是唯一监督者（LaunchAgent `com.azmove.signet` 运行 `signet supervise --home ~/.signet`，它直接 exec 成 `ctl.py run`，网关退出自动拉起）；换代码后手动重启用 `signet restart`（见下）。
-- 运行中的网关：Signet 1.0.0，从仓库根目录 `uv tool install --force --reinstall .` 安装。独立项目，不依赖上游（致谢见 README 末尾，许可证见 LICENSE）。
-- 白名单：`~/.signet/allowlist.json`，目前有 Muse 虚拟机和 Hark 沙箱两台（Hark 的接入见 [connect-hark.md](connect-hark.md)）；改白名单不用重启，自动重载。
+- Local directory: `~/muse`
+- MCP URL: `https://mac-studio.example.ts.net/mcp` (unchanged)
+- Local admin console: <http://127.0.0.1:8787/ui>
+- Current permission level: Power (read/write files and run commands).
+- Startup: starts at login, and launchd is the only supervisor (LaunchAgent `com.azmove.signet` runs `signet supervise --home ~/.signet`, which execs `ctl.py run`; the gateway is restarted automatically if it exits). After changing code, restart manually with `signet restart` (see below).
+- Running gateway: Signet 1.0.0, installed from the repository root with `uv tool install --force --reinstall .`. Standalone project, no upstream dependency (credits in the [README](../README.md#acknowledgements), license in LICENSE).
+- Allowlist: `~/.signet/allowlist.json`, currently two nodes: the Muse VM and the Hark sandbox (for Hark see [connect-hark.md](connect-hark.md)). Changes are reloaded automatically, no restart needed.
 
-Signet 提供命令行和本机 Web 控制台，不需要独立的 Mac 图形应用。
+Signet provides a CLI and a local web console; no separate Mac GUI app is needed.
 
-## 安装和首次连接
+## Installation and first connection
 
-需要 Python 3.11+、`uv` 和已登录的 Tailscale。本机已安装 Signet；重新安装可运行：
+Requires Python 3.11+, `uv`, and a logged-in Tailscale. Signet is already installed on this Mac; to reinstall:
 
 ```bash
 cd ~/muse/signet
 uv tool install --force --reinstall .
 ```
 
-启动由 LaunchAgent 接管（直接运行 ctl，不经监督脚本），不用手动跑命令。手动重启（内网模式，不开 Funnel）：
+Startup is handled by the LaunchAgent (it runs ctl directly, no supervisor script), so there is nothing to run by hand. To restart manually (tailnet-only mode, no Funnel):
 
 ```bash
 signet restart
 ```
 
-`signet restart` 识别 launchd 托管后走 `launchctl kickstart -k`，`signet stop` 走 `launchctl bootout`，不会再产生游离 ctl；ctl 本身用 flock 单实例锁兜底。`tailscale serve` 的配置重启后还在，ctl 启动时会按 `SIGNET_TAILSCALE_SERVE=1` 幂等确认一次。不要用 `--tunnel funnel`，也不要用默认的 auto（Funnel 失效时 auto 可能悄悄改走公网 Cloudflare 隧道）。
+When the gateway is managed by launchd, `signet restart` uses `launchctl kickstart -k` and `signet stop` uses `launchctl bootout`, so no stray ctl is left behind; ctl also holds a single-instance flock as a backstop. The `tailscale serve` configuration survives restarts, and ctl re-applies it idempotently at startup when `SIGNET_TAILSCALE_SERVE=1`. Do not use `--tunnel funnel`, and do not use the default `auto` either (when Funnel fails, `auto` may silently fall back to a public Cloudflare tunnel).
 
-新机器首次连接：先在该机器上生成 Ed25519 密钥对（私钥留本机 0600），把公钥登记到 Mac 的白名单：
+First connection from a new machine: generate an Ed25519 key pair on that machine (keep the private key there, mode 0600) and register the public key in the Mac's allowlist:
 
 ```bash
-python3 scripts/signet-sign.py keygen <私钥文件>   # 打印公钥
+python3 scripts/signet-sign.py keygen <private key file>   # prints the public key
 ```
 
-把公钥连同节点名、node_id 加进 `~/.signet/allowlist.json`。客户端每个请求带 `X-Signet-Node` / `X-Signet-Timestamp` / `X-Signet-Signature` 三个头，签名覆盖 `方法 + 路径 + 时间戳 + body 的 SHA-256`。
+Add the public key, together with the node name and node_id, to `~/.signet/allowlist.json`. The client sends three headers with every request, `X-Signet-Node` / `X-Signet-Timestamp` / `X-Signet-Signature`, and the signature covers `method + path + timestamp + SHA-256 of the body`.
 
-完成后，让 Muse 列出工作目录中的文件，确认连接和权限正常。
+Then ask Muse to list the files in the workspace to confirm that the connection and permissions work.
 
-## 关机后自动启动
+## Starting again after a shutdown
 
-重新开机并连接 Tailscale 后，LaunchAgent 会自动拉起网关（登录后直接运行 ctl，ctl 等 Tailscale 就绪后幂等确认内网发布）。不用手动操作；如果网关没起来，先确认 Tailscale 已登录，再双击 `启动网关.command` 或跑 `scripts/start.sh`。停止网关用 `scripts/stop.sh` 或 `signet stop`（bootout launchd 任务，防止自动拉起）。
+After the Mac boots and Tailscale is connected, the LaunchAgent starts the gateway automatically (it runs ctl at login; ctl waits for Tailscale and then idempotently confirms the tailnet publish). Nothing to do by hand. If the gateway did not come up, first check that Tailscale is logged in, then double-click `启动网关.command` or run `scripts/start.sh`. To stop the gateway use `scripts/stop.sh` or `signet stop` (boots out the launchd job so it is not restarted).
 
-Mac 需要保持开机和联网。如果 `tailscale serve` 的配置丢了，重新运行 `tailscale serve --bg --https=443 http://127.0.0.1:8787` 即可。
+The Mac must stay powered on and online. If the `tailscale serve` configuration is lost, run `tailscale serve --bg --https=443 http://127.0.0.1:8787` again.
 
-## 检查与排错
+## Checks and troubleshooting
 
 ```bash
 signet status
@@ -61,20 +61,20 @@ tailscale serve status
 launchctl list com.azmove.signet
 ```
 
-- `tailscale serve status` 应显示 `https://mac-studio.example.ts.net (tailnet only)`；如果显示 Funnel on，说明公网入口还开着，运行 `tailscale funnel off` 关闭。
-- 本机健康地址是 <http://127.0.0.1:8787/health>；本机正常不代表内网一定可达。
-- 签名不对、白名单外节点返回 HTTP 403，没带签名头返回 401；审计日志在 `~/.signet/logs/signet_audit.jsonl`，记了来源 IP 和拒绝原因（`tailscale_*`）。
-- 从公网连不上是正常的：Funnel 已关，只有 Tailscale 内网设备能访问。
-- Muse 无法访问文件时，检查服务是否运行、目录是否正确、节点在不在白名单、签名时间戳是否对时（60 秒窗口）。
-- `launchctl list com.azmove.signet` 应有 PID，且该 PID 就是 ctl（`signet status` 会显示 supervisor 为 launchd）；如果没有，先看日志 `~/Library/Logs/signet.log`。换代码重启用 `signet restart`。
-- 回滚：检出上一个提交后重新安装重启，命令见 README 回滚一节。
+- `tailscale serve status` should show `https://mac-studio.example.ts.net (tailnet only)`. If it shows Funnel on, the public entry is still open; turn it off with `tailscale funnel off`.
+- The local health URL is <http://127.0.0.1:8787/health>. Healthy locally does not guarantee it is reachable over the tailnet.
+- A bad signature or a node not on the allowlist gets HTTP 403; a request without signature headers gets 401. The audit log is `~/.signet/logs/signet_audit.jsonl` and records the source IP and the rejection reason (`tailscale_*`).
+- Not being reachable from the public internet is expected: Funnel is off and only tailnet devices can connect.
+- If Muse cannot access files, check that the service is running, the directory is correct, the node is on the allowlist, and the signing clock is in sync (60-second window).
+- `launchctl list com.azmove.signet` should show a PID, and that PID is ctl (`signet status` shows launchd as the supervisor). If not, look at `~/Library/Logs/signet.log` first. After changing code, restart with `signet restart`.
+- Rollback: check out the previous commit, reinstall and restart; see [Rollback](../README.md#rollback) in the README.
 
-## 安全提醒
+## Security notes
 
-- 现在是仅内网访问 + 节点白名单 + 私钥签名：即使别人知道地址，没有 tailnet 权限和白名单节点的私钥也连不上、用不了。
-- 节点私钥只放本机 0600，不进仓库、不进聊天；丢了就从白名单删行、从 tailnet 踢掉设备。
-- Power 模式不是操作系统级沙箱：文件工具限制在工作区内，但 shell 以本机用户身份运行，能读写整个 home 目录、执行任意命令、访问内网，等于本机账号的完整权限（不是 root，sudo 仍需密码）。不需要 shell 时可在控制台改为 Standard 或 Read-only。
-- 控制台只供本机访问；目录文件可能被发送给 Muse，请勿共享不希望其读取的内容。
-- 2026-12-10 安全审计：未发现后门、硬编码凭证或偷传数据。审计中提到的 `git -c` 配置注入经同日实测已证伪（子命令后的 `-c` 是子命令选项不是配置），没有打补丁。
+- Access is now tailnet-only + node allowlist + private-key signatures: knowing the URL is not enough without tailnet access and an allowlisted node's private key.
+- Keep node private keys on their own machine at 0600, never in the repo or in chats. If one is lost, delete its allowlist line and remove the device from the tailnet.
+- Power mode is not an OS-level sandbox: the file tools are confined to the workspace, but the shell runs as the local user and can read/write the whole home directory, run any command and reach the LAN, i.e. full rights of the local account (not root; sudo still needs the password). If you do not need the shell, switch to Standard or Read-only in the console.
+- The console is local-only. Files in the directory may be sent to Muse; do not share anything you do not want it to read.
+- Security audit on 2026-12-10: no backdoors, hard-coded credentials or data exfiltration found. The `git -c` config injection mentioned in the audit was disproven by testing the same day (a `-c` after the subcommand is a subcommand option, not config), so no patch was applied.
 
-本记录基于 2026-12-10 的 macOS 配置，2026-12-12 按 Signet 切流后的状态更新。
+This document reflects the macOS setup as of 2026-12-10, updated on 2026-12-12 after the switch to Signet.

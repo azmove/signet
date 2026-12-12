@@ -1,77 +1,77 @@
-# Mac Studio MCP 功能列表
+# Mac Studio MCP Feature List
 
-中文 | [English](mcp-features.en.md)
+**English** | [简体中文](mcp-features.zh-CN.md)
 
-> 生成时间：2026-12-10；更新时间：2026-12-12（Signet 改名）
-> 网关：`https://mac-studio.example.ts.net/mcp`（Signet 1.0.0，独立项目）
-> 工作区：`~/muse`（macOS，Power 模式，允许 shell）
-> 认证：Tailscale 身份 + Ed25519 请求签名（唯一鉴权方式）
-> 工具总数：24 个
-> 访问方式：仅 Tailscale 内网（2026-12-10 已关闭 Tailscale Funnel，改用 `tailscale serve`；公网无法访问）
-> 运行中的网关：Signet 1.0.0，LaunchAgent `com.azmove.signet` 常驻监督
+> Generated: 2026-12-10; updated: 2026-12-12 (renamed to Signet)
+> Gateway: `https://mac-studio.example.ts.net/mcp` (Signet 1.0.0, standalone project)
+> Workspace: `~/muse` (macOS, Power mode, shell allowed)
+> Authentication: Tailscale identity + Ed25519 request signatures (the only method)
+> Total tools: 24
+> Access: Tailscale tailnet only (Tailscale Funnel was turned off on 2026-12-10 in favor of `tailscale serve`; not reachable from the public internet)
+> Running gateway: Signet 1.0.0, supervised by the LaunchAgent `com.azmove.signet`
 
-## 一、查看工作区
+## 1. Inspecting the workspace
 
-| 工具 | 功能 |
+| Tool | What it does |
 | --- | --- |
-| `workspace_spec` | 返回工作区根目录、操作系统/shell、搜索引擎、工具清单和各项限制，一次摸清环境 |
-| `files_list` | 列出工作区或挂载目录下的文件和目录（跳过 git 内部文件、敏感信息、缓存和构建目录） |
-| `files_glob` | 按 glob 模式递归匹配文件路径，如 `**/*.py` |
+| `workspace_spec` | Returns the workspace root, OS/shell, search engine, tool list and all limits, so the environment is known in one call |
+| `files_list` | Lists files and directories in the workspace or a mounted directory (skips git internals, secrets, caches and build directories) |
+| `files_glob` | Recursively matches file paths by glob pattern, e.g. `**/*.py` |
 
-## 二、搜索与阅读
+## 2. Searching and reading
 
-| 工具 | 功能 |
+| Tool | What it does |
 | --- | --- |
-| `files_search` | 按正则搜索工作区文本文件（rg 或 Python 后备），多查询优先用批量版 |
-| `files_search_batch` | 一次往返并发执行 1–8 个搜索/glob/大纲查询，共享预算 |
-| `files_outline` | 读大文件前先提取类、函数、方法、标题或键名及准确行号 |
-| `files_read` | 按行号分片读文本文件，或读指定符号（类/函数/标题），单次最多 800 行，内容无损且已脱敏 |
-| `files_read_batch` | 一次读最多 10 个文件分片或符号，总预算 2000 行 |
-| `files_read_image` | 读工作区图片（PNG/JPEG/WebP/GIF，≤4 MiB），返回图片内容和尺寸，支持 OCR 和视觉问答 |
+| `files_search` | Regex search over text files in the workspace (rg, or a Python fallback); prefer the batch version for several queries |
+| `files_search_batch` | Runs 1–8 search/glob/outline queries concurrently in one round trip, with a shared budget |
+| `files_outline` | Before reading a large file, extracts classes, functions, methods, headings or keys with exact line numbers |
+| `files_read` | Reads a text file by line range, or a named symbol (class/function/heading); up to 800 lines per call, lossless and redacted |
+| `files_read_batch` | Reads up to 10 file ranges or symbols at once, 2000-line total budget |
+| `files_read_image` | Reads an image from the workspace (PNG/JPEG/WebP/GIF, ≤4 MiB) and returns the image and its dimensions, for OCR and visual Q&A |
 
-## 三、编辑文件
+## 3. Editing files
 
-| 工具 | 功能 |
+| Tool | What it does |
 | --- | --- |
-| `files_patch` | 精确 surgical 编辑单个文件，或原子化批量改最多 20 个文件，可选改后验证、失败自动回滚 |
-| `files_write` | 创建或覆盖 UTF-8 文本文件（≤2 MiB，覆盖需 `overwrite=true`） |
-| `files_move` | 移动或重命名工作区内的文件/目录（限制在工作区内，拒绝覆盖目录或受保护文件） |
-| `files_delete` | 删除文件、空目录或整个目录树（递归删除会自动建检查点） |
-| `checkpoints_manage` | 列出、查看差异或原子化恢复改动前自动生成的检查点 |
+| `files_patch` | Precise surgical edits to one file, or an atomic batch over up to 20 files, with optional post-edit verification and automatic rollback on failure |
+| `files_write` | Creates or overwrites a UTF-8 text file (≤2 MiB; overwriting needs `overwrite=true`) |
+| `files_move` | Moves or renames files/directories inside the workspace (confined to the workspace; refuses to overwrite directories or protected files) |
+| `files_delete` | Deletes a file, an empty directory or a whole tree (recursive deletes create a checkpoint first) |
+| `checkpoints_manage` | Lists, diffs or atomically restores the checkpoints created automatically before changes |
 
-## 四、运行命令与任务
+## 4. Running commands and jobs
 
-| 工具 | 功能 |
+| Tool | What it does |
 | --- | --- |
-| `exec_tool` | 运行短时白名单工具（≤30 秒）：git、rg、pytest、python_check、npm_test、bun_test、go_test、cargo_check、session_sync、wt、shell；超过 15 秒用 job_submit |
-| `shell_exec` | 运行短时 shell 命令（≤30 秒，仅 Power 模式，环境已净化、输出已脱敏）。注意：shell 不受工作区限制，以本机用户身份运行，可访问整个 home 目录和系统文件 |
-| `job_submit` | 异步提交长时白名单命令（≤600 秒），可长轮询等待 |
-| `job_status` | 查询异步任务的实时状态和脱敏输出，支持增量读取 |
-| `job_list` | 列出最近的异步后台任务 |
-| `job_cancel` | 取消排队中或运行中的异步任务 |
-| `proc_manage` | 管理长期后台进程（开发服务器、监听器、REPL），支持就绪特征/端口等待和长轮询 |
-| `local_http_check` | 探测本机 HTTP 开发服务器（端口 1024–65535），屏蔽控制端口、禁用重定向、输出脱敏 |
+| `exec_tool` | Runs short allowlisted tools (≤30 s): git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt, shell; use job_submit for anything over 15 s |
+| `shell_exec` | Runs a short shell command (≤30 s, Power mode only, sanitized environment, redacted output). Note: the shell is not confined to the workspace; it runs as the local user and can reach the whole home directory and system files |
+| `job_submit` | Submits a long allowlisted command asynchronously (≤600 s), with long-polling |
+| `job_status` | Live status and redacted output of an async job, with incremental reads |
+| `job_list` | Lists recent async background jobs |
+| `job_cancel` | Cancels a queued or running async job |
+| `proc_manage` | Manages long-running background processes (dev servers, watchers, REPLs), with ready-pattern/port waits and long-polling |
+| `local_http_check` | Probes a local HTTP dev server (ports 1024–65535); control ports blocked, redirects disabled, output redacted |
 
-## 五、记忆与协作
+## 5. Memory and collaboration
 
-| 工具 | 功能 |
+| Tool | What it does |
 | --- | --- |
-| `memory_manage` | 跨会话管理本地持久记忆（全局或 `project:<名称>`），只保存已确认的规则、决定或教训，不存敏感信息 |
-| `collab_board` | 多客户端/多智能体协作看板与文件租约（读、发帖、续接、主题、阻塞项、认领/释放租约） |
+| `memory_manage` | Manages persistent local memory across sessions (global or `project:<name>`); stores only confirmed rules, decisions or lessons, never secrets |
+| `collab_board` | Collaboration board and file leases for multiple clients/agents (read, post, continue, topics, blockers, claim/release leases) |
 
-## 权限与限制
+## Permissions and limits
 
-- 文件工具（`files_*`、检查点等）限制在 `~/muse` 内，读工作区外路径（如 `/etc/hosts`）会被拒绝；敏感路径（.ssh、.aws、.env、密钥文件等）也被屏蔽。
-- **shell 不受工作区限制**：`shell_exec`、`exec_tool`、`job_submit` 以本机 macOS 用户（uid 501）身份运行，可读写整个 home 目录、系统文件，访问内网；`sudo` 仍需 Mac 密码，不是 root。白名单节点的私钥等于本机账号的完整权限。
-- 文件读取单次最多 800 行、单个文件 10 MiB，写入最多 2 MiB。
-- 同步命令最多 30 秒，异步任务最多 600 秒，最多 3 个并发任务、20 个排队任务。
-- Mac Studio 需开机且 Tailscale 在线才能访问；Muse 和 Hark 都经 Tailscale 内网连接。
-- 网关由 launchd 唯一托管（任务 `com.azmove.signet` 直接运行 ctl），重启用 `signet restart`（内部走 `launchctl kickstart -k`）；不要手动再起一个 `signet up` 或游离 ctl（单实例锁会拒绝第二个 ctl）。
-- 重启网关请用 `--tunnel none`，不要用 `--tunnel funnel` 或默认 auto（auto 在 Funnel 失效时可能悄悄改走公网 Cloudflare 隧道）。
+- File tools (`files_*`, checkpoints, etc.) are confined to `~/muse`; reading paths outside the workspace (such as `/etc/hosts`) is refused, and sensitive paths (.ssh, .aws, .env, key files, etc.) are blocked too.
+- **The shell is not confined to the workspace**: `shell_exec`, `exec_tool` and `job_submit` run as the local macOS user (uid 501) and can read/write the whole home directory and system files and reach the LAN; `sudo` still needs the Mac password, so it is not root. An allowlisted node's private key equals the full rights of the local account.
+- File reads: up to 800 lines per call and 10 MiB per file; writes up to 2 MiB.
+- Sync commands up to 30 s, async jobs up to 600 s, at most 3 concurrent jobs and 20 queued.
+- The Mac Studio must be on and Tailscale online to be reachable; Muse and Hark connect through the tailnet.
+- The gateway is supervised only by launchd (job `com.azmove.signet` runs ctl directly). Restart with `signet restart` (which uses `launchctl kickstart -k`); do not start another `signet up` or a stray ctl by hand (the single-instance lock refuses a second ctl).
+- When restarting the gateway by hand use `--tunnel none`, not `--tunnel funnel` or the default `auto` (when Funnel fails, `auto` may silently fall back to a public Cloudflare tunnel).
 
-## 安全说明（2026-12-10 审计）
+## Security notes (2026-12-10 audit)
 
-- 审计结论：未发现后门、硬编码凭证、偷传数据。
-- 已知问题：`local_http_check` 可向本机回环服务发改状态的请求；collab 活动日志会明文保存命令原文。
-- 已证伪（2026-12-10 实测）：审计中提到的 `git commit -c core.editor=<命令>` 配置注入跑不通——Apple Git 2.54.0 下子命令后的 `-c` 是子命令选项（commit 是复用信息、switch 是建分支、branch 是复制、diff/show 是精简摘要），不是配置；前置 `-c` 和 `--config-env`/`--exec-path` 本来就被网关拦截，`git config` 子命令也不在允许列表里。没有打补丁。
-- 审计报告保存在 Muse 云端工作区（不在本仓库里）。
+- Conclusion: no backdoors, hard-coded credentials or data exfiltration found.
+- Known issues: `local_http_check` can send state-changing requests to local loopback services; the collab activity log stores command text in plain text.
+- Disproven (tested 2026-12-10): the `git commit -c core.editor=<command>` config injection mentioned in the audit does not work. With Apple Git 2.54.0, a `-c` after the subcommand is a subcommand option (reuse message for commit, create branch for switch, copy for branch, compact summary for diff/show), not config; a leading `-c` and `--config-env`/`--exec-path` are already blocked by the gateway, and the `git config` subcommand is not on the allowlist. No patch was applied.
+- The audit report is kept in Muse's cloud workspace (not in this repository).

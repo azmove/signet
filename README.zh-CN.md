@@ -44,7 +44,7 @@ Signet 是独立项目：自己的仓库、名字、版本和鉴权体系，运�
 | **端点** | `https://mac-studio.example.ts.net/mcp` |
 | **工作区** | `~/muse` |
 | **权限档位** | Power（文件工具 + shell） |
-| **工具** | 24 个，见 [MCP 功能列表](docs/mcp-features.md) |
+| **工具** | 24 个，见 [MCP 功能列表](docs/mcp-features.zh-CN.md) |
 
 ## 特性
 
@@ -184,9 +184,9 @@ signet/
 
 | 文档 | 简体中文 | English |
 | --- | --- | --- |
-| Muse 接入：连接、启动、排错 | [connect-muse.md](docs/connect-muse.md) | [connect-muse.en.md](docs/connect-muse.en.md) |
-| Hark 接入：用户态 Tailscale + SOCKS5 | [connect-hark.md](docs/connect-hark.md) | [connect-hark.en.md](docs/connect-hark.en.md) |
-| MCP 功能列表：24 个工具、权限与限制 | [mcp-features.md](docs/mcp-features.md) | [mcp-features.en.md](docs/mcp-features.en.md) |
+| Muse 接入：连接、启动、排错 | [connect-muse.zh-CN.md](docs/connect-muse.zh-CN.md) | [connect-muse.md](docs/connect-muse.md) |
+| Hark 接入：用户态 Tailscale + SOCKS5 | [connect-hark.zh-CN.md](docs/connect-hark.zh-CN.md) | [connect-hark.md](docs/connect-hark.md) |
+| MCP 功能列表：24 个工具、权限与限制 | [mcp-features.zh-CN.md](docs/mcp-features.zh-CN.md) | [mcp-features.md](docs/mcp-features.md) |
 
 ## 回滚
 

@@ -44,7 +44,7 @@ Signet is a standalone project with its own repository, name, version, and authe
 | **Endpoint** | `https://mac-studio.example.ts.net/mcp` |
 | **Workspace** | `~/muse` |
 | **Profile** | Power (file tools + shell) |
-| **Tools** | 24 — see [MCP feature list](docs/mcp-features.en.md) |
+| **Tools** | 24 — see [MCP feature list](docs/mcp-features.md) |
 
 ## Features
 
@@ -184,9 +184,9 @@ signet/
 
 | Guide | English | 简体中文 |
 | --- | --- | --- |
-| Connecting Muse: setup, startup, troubleshooting | [connect-muse.en.md](docs/connect-muse.en.md) | [connect-muse.md](docs/connect-muse.md) |
-| Connecting Hark: userspace Tailscale + SOCKS5 | [connect-hark.en.md](docs/connect-hark.en.md) | [connect-hark.md](docs/connect-hark.md) |
-| MCP feature list: 24 tools, permissions, limits | [mcp-features.en.md](docs/mcp-features.en.md) | [mcp-features.md](docs/mcp-features.md) |
+| Connecting Muse: setup, startup, troubleshooting | [connect-muse.md](docs/connect-muse.md) | [connect-muse.zh-CN.md](docs/connect-muse.zh-CN.md) |
+| Connecting Hark: userspace Tailscale + SOCKS5 | [connect-hark.md](docs/connect-hark.md) | [connect-hark.zh-CN.md](docs/connect-hark.zh-CN.md) |
+| MCP feature list: 24 tools, permissions, limits | [mcp-features.md](docs/mcp-features.md) | [mcp-features.zh-CN.md](docs/mcp-features.zh-CN.md) |
 
 ## Rollback
 
