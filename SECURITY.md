@@ -1,0 +1,77 @@
+# Security Policy
+
+## Supported Versions
+
+Security fixes are backported to the current minor release line only:
+
+| Version | Supported |
+| :--- | :--- |
+| `1.0.x` | Yes |
+| `< 1.0.0` | Historical upstream releases; no Signet support |
+
+
+## Reporting a Vulnerability
+
+Please **do not** open a public GitHub issue for an unpatched security vulnerability, and never paste live `SIGNET_TOKEN` values, OAuth tokens, or private tunnel URLs into public threads.
+
+1. Use GitHub Private Vulnerability Reporting: [Report a vulnerability](https://github.com/mingzi206-gh/GemBridge/security/advisories/new).
+2. Include the affected Signet version (`signet --version`), operating system, active security profile (`power`, `standard`, or `readonly`), minimal reproduction steps, and security impact.
+3. Maintainers aim to acknowledge private reports within **72 hours** and coordinate a fix and release advisory before public disclosure.
+
+## Trust Boundary Overview
+
+Treat `SIGNET_TOKEN` as local developer access inside the configured workspace and security profile. Signet enforces defense-in-depth guardrails designed to contain accidental agent drift during trusted personal sessions; it is **not** a multi-tenant OS/VM sandbox. If you run Signet against untrusted repositories or grant access to untrusted callers, isolate it inside a container, VM, or dedicated low-privilege OS user.
+
+### 1. Three Security Profiles & Emergency Pause
+
+Profiles can be switched live in `http://127.0.0.1:8787/ui` or via `SIGNET_SECURITY_PROFILE`:
+
+- **`power` *(default since v0.6.0)***: Full workspace file operations, 10 allowlisted dev tools, persistent local memory (`memory_manage`), cross-client collaboration board (`collab_board`), workspace-jailed `shell_exec`, persistent background processes (`proc_manage`), guarded `git push` (protected branches, force-push, `--mirror`, and remote branch deletions are blocked), and automatic pre-mutation file checkpoints (24 native MCP tools; 23 when built-in memory is disabled/delegated).
+- **`standard`** (`--standard` / `SIGNET_ALLOW_SHELL=0`): Workspace file edits, `memory_manage`, `collab_board`, and 10 allowlisted dev tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) with no arbitrary shell, no `git push`, and write-protected root governance files (`AGENTS.md`, `CLAUDE.md`, `ACTIVE_SESSIONS.md`) (22 native MCP tools; 21 when built-in memory is disabled/delegated).
+- **`readonly`** (`--read-only` / `SIGNET_READ_ONLY=1`): Strictly read, glob, search, batch search, outline, image inspection, read-only `memory_manage`/`collab_board`, `workspace_spec`, read-only `git`, and loopback `GET`/`HEAD` probes; zero file writes and zero shell (15 native MCP tools; 14 when built-in memory is disabled/delegated).
+- **Emergency Pause (`423 Locked`)**: Flipping **Pause writes** in `/ui` immediately rejects all remote mutations across REST and MCP without terminating running read sessions.
+
+### 2. PathJail, Secret Exclusions & Checkpoints
+
+- **Workspace & `@mount` confinement**: All file operations are jailed to `SIGNET_WORKSPACE_ROOT` and explicit `@alias` mounts (`ro` or `rw`). Path validation rejects NUL bytes, Windows trailing dots/spaces, NTFS Alternate Data Streams (ADS), pre-resolve symlinks/junctions, hardlinks (`st_nlink > 1`), and `.git` internals.
+- **Denied secret directories & globs**: The control directory (`~/.signet`), `.git`, `.ssh`, `.aws`, `.kube`, `.docker`, `.gnupg`, `.cloudflared`, and sensitive filename globs (`.env`, `.env.*`, `*.env`, `.envrc`, `*.pem`, `*.key`, `*.ppk`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.cred`, `*.secret`, `*.secrets`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `hosts.yml`, `config.local.json`, plus non-manifest `.txt` files containing `secret`/`credential`/`password`/`token`/`api_key`) are blocked from reading, listing, searching, moving, deleting, and checkpoint capture.
+- **OS system folder & loopback control-port protection**: Even when opt-in `SIGNET_ALLOW_BROAD_ROOTS=1` is enabled, the gateway control dir, secret globs, and OS core folders (`C:\Windows`, `Program Files`, `/proc`, `/sys`, `/dev`, `/etc`, `/boot`, `/root`, `/sbin`, `/bin`, `/lib`, `/lib64`, `/usr`, `/System`, `/Library`, `/private`) remain protected; `local_http_check` blocks protected local browser/debugger/proxy/GUI control ports (`2375`, `7890`, `7897`, `8384`, `8765`, `8766`, `9097`, `9222`, `9223`, `9229`, `19222`-`19229`) and redacts `Set-Cookie`/`Authorization` response headers.
+- **Pre-mutation checkpoints & output redaction**: Writes, patches, moves, and deletes automatically create rollback snapshots with symlink/ancestor confinement checks, and tool outputs/logs are redacted for tokens, PEM keys, and common secret formats.
+
+### 3. Loopback-Only Local Console (`/ui`)
+
+- The gateway binds strictly to `127.0.0.1:<port>` (never `0.0.0.0`).
+- `/ui` and `/_local/api/*` enforce `is_strict_local_request`: any request arriving with proxy or tunnel headers (`X-Forwarded-*`, `Forwarded`, `CF-Connecting-IP`, `CF-Ray`, `Tailscale-User-Login`, `Via`, `X-Real-IP`) or a non-loopback peer/Host immediately receives **`404 Not Found`**.
+- All mutating and sensitive `/_local/api/*` endpoints require a strict loopback `Origin`/`Referer` header and a per-process random CSRF token (`X-Signet-UI-CSRF`).
+- `/ui` serves zero external fonts, scripts, or CDNs, applies `Cache-Control: no-store`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and strict nonce-based Content Security Policy (CSP).
+
+### 4. Authentication & OAuth 2.1 Hardening
+
+- **Master token**: 64-hex random `SIGNET_TOKEN` stored in `~/.signet/signet.env` with owner-only file ACLs (`0600` on POSIX, user-SID-only `icacls` on Windows). Placeholder and low-entropy tokens are rejected at startup.
+- **Rate limiting & proxy hygiene**: Constant-time token comparison, rightmost trusted-proxy `X-Forwarded-For` IP extraction (`SIGNET_TRUSTED_PROXY_HOPS`), and bounded 1024-key LRU auth rate limiting.
+- **OAuth 2.1 + PKCE S256 + DCR**: Atomic single-use CSRF and authorization code exchange, strict `redirect_uri` validation (blocking userinfo spoofing and dangerous schemes such as `ms-msdt`, `file`, `javascript`, `smb`, `data`), and **refresh token family revocation** that invalidates the entire token family and closes active SSE streams upon post-grace replay.
+- **2-minute one-time pairing codes**: `signet pair` and `/ui` issue short-lived 8-character Crockford base32 pairing codes (`XXXX-XXXX`, SHA-256 hashed in `oauth.db`, single-use, 120-second TTL, IP rate-limited) so OAuth web clients can authorize without pasting the master `SIGNET_TOKEN` into browser forms.
+
+### 5. Opt-In Local Capabilities (Default OFF)
+
+- **Local Desktop Handoff (`SIGNET_ALLOW_DESKTOP_HANDOFF=0`)**: Disabled by default. When explicitly enabled, exposes `desktop_handoff` for `http`/`https` URL opening (rejecting userinfo/non-HTTP schemes), workspace-jailed non-executable file opening (blocking `.exe`, `.bat`, `.ps1`, `.sh`, `.py`, `.js`, `.jar`, etc.), rate-limited notifications (5/min, zero shell interpolation), and `clipboard_write` (64 KiB cap).
+- **Clipboard Read (`SIGNET_ALLOW_CLIPBOARD_READ=0`)**: Disabled by default and requires both `SIGNET_ALLOW_DESKTOP_HANDOFF=1` and `SIGNET_ALLOW_CLIPBOARD_READ=1`. Output is capped at 16 KiB and passed through secret redaction.
+- **Local MCP Hub (`stdio` bridging)**: Strictly opt-in via local `/ui` discovery/import or curated 1-click presets. Bridged outputs are redacted and bounded (48 KB per text block / 64 KB total text), and Windows `.cmd` shim resolution blocks shell metacharacters.
+
+## Emergency Token & Session Rotation
+
+If you suspect `SIGNET_TOKEN`, an OAuth session, or a tunnel URL was exposed:
+
+1. **Freeze mutations immediately**: Open `http://127.0.0.1:8787/ui` and enable **Pause writes** (all remote write/exec calls immediately return `423 Locked`).
+2. **Revoke all OAuth sessions**: Click **Revoke Sessions** in `/ui` to invalidate all active OAuth access and refresh tokens and close open MCP SSE streams.
+3. **Rotate the master token**:
+   ```bash
+   signet rotate-token
+   ```
+   (Add `--home /path/to/home` if using a custom control directory. This atomically generates a fresh 64-hex token in `signet.env` and re-hardens owner-only ACLs.)
+4. **Restart the gateway**:
+   ```bash
+   signet restart
+   ```
+   (Or stop your foreground `signet up` terminal and start it again.)
+5. **Audit & roll back if needed**: Review `~/.signet/logs/signet_audit.jsonl` and inspect or restore pre-mutation snapshots in `/ui` under **Checkpoints**.

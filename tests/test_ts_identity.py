@@ -1,0 +1,484 @@
+"""Tailscale-identity auth tests for the fork (stdlib + Starlette + cryptography).
+
+Covers the redesign plan's middleware contract:
+- allowlisted node + valid Ed25519 signature + matching whois -> 200, 24 tools
+- non-allowlisted node -> 403
+- bad signature -> 403
+- stale / replayed timestamp -> 403
+- missing identity headers -> 401
+- X-Forwarded-For spoof from a non-loopback peer -> denied
+- whois failure -> denied
+- whois node mismatch (claimed node != whois node) -> 403
+- OAuth routes absent when disabled; master token denied when its flag is off,
+  allowed when the flag is on (break-glass)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import secrets
+import tempfile
+import time
+import unittest
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives import serialization
+from starlette.applications import Starlette
+
+from signet import server
+from signet import ts_identity
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+NODE_A = "test-muse.example.ts.net"
+NODE_A_ID = "nbTESTMUSE0000000001"
+IP_A = "100.64.0.1"
+NODE_B = "test-other.example.ts.net"
+NODE_B_ID = "nbTESTOTHER00000002"
+IP_B = "100.64.0.2"
+IP_WHOIS_FAIL = "100.64.0.9"
+
+_WHOIS_TEXT = {
+    IP_A: (
+        "Machine:\n"
+        f"  Name:          {NODE_A}\n"
+        f"  ID:            {NODE_A_ID}\n"
+        f"  Addresses:     [{IP_A}/32]\n"
+        "User:\n"
+        "  Name:     tester@example.com\n"
+        "  ID:       1234\n"
+    ),
+    IP_B: (
+        "Machine:\n"
+        f"  Name:          {NODE_B}\n"
+        f"  ID:            {NODE_B_ID}\n"
+        f"  Addresses:     [{IP_B}/32]\n"
+        "User:\n"
+        "  Name:     other@example.com\n"
+        "  ID:       5678\n"
+    ),
+}
+
+
+def _fake_run_whois(ip: str) -> str | None:
+    return _WHOIS_TEXT.get(ip)
+
+
+async def _asgi_request(
+    app: Starlette,
+    method: str,
+    path: str,
+    *,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+    query: str = "",
+    client: tuple[str, int] = ("127.0.0.1", 54321),
+    port: int = 18787,
+) -> tuple[int, dict[str, str], bytes]:
+    hdrs: list[tuple[bytes, bytes]] = [(b"host", f"127.0.0.1:{port}".encode("ascii"))]
+    if body:
+        hdrs.append((b"content-length", str(len(body)).encode("ascii")))
+    for k, v in (headers or {}).items():
+        hdrs.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": query.encode("ascii"),
+        "headers": hdrs,
+        "client": client,
+        "server": ("127.0.0.1", port),
+    }
+    sent = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    status = 500
+    resp_headers: dict[str, str] = {}
+    chunks: list[bytes] = []
+
+    async def send(msg: dict[str, Any]) -> None:
+        nonlocal status
+        if msg["type"] == "http.response.start":
+            status = int(msg["status"])
+            for hk, hv in msg.get("headers", []):
+                resp_headers[hk.decode("latin-1").lower()] = hv.decode("latin-1")
+        elif msg["type"] == "http.response.body":
+            chunks.append(msg.get("body", b""))
+
+    await app(scope, receive, send)
+    return status, resp_headers, b"".join(chunks)
+
+
+@asynccontextmanager
+async def _asgi_lifespan(app: Starlette):
+    in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    out_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    scope = {"type": "lifespan", "asgi": {"version": "3.0", "spec_version": "2.0"}}
+    task = asyncio.create_task(app(scope, in_q.get, out_q.put))
+    try:
+        await in_q.put({"type": "lifespan.startup"})
+        started = await asyncio.wait_for(out_q.get(), timeout=10.0)
+        assert started.get("type") == "lifespan.startup.complete", started
+        yield
+    finally:
+        await in_q.put({"type": "lifespan.shutdown"})
+        stopped = await asyncio.wait_for(out_q.get(), timeout=10.0)
+        await asyncio.wait_for(task, timeout=10.0)
+        assert stopped.get("type") == "lifespan.shutdown.complete", stopped
+
+
+def _pub_b64(private_key: Ed25519PrivateKey) -> str:
+    raw = private_key.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _signed_headers(
+    private_key: Ed25519PrivateKey,
+    node: str,
+    method: str,
+    path: str,
+    body: bytes,
+    *,
+    timestamp: int | None = None,
+) -> dict[str, str]:
+    ts = timestamp if timestamp is not None else int(time.time())
+    sig = ts_identity.sign_request(private_key, method, path, ts, body)
+    return {
+        "X-Signet-Node": node,
+        "X-Signet-Timestamp": str(ts),
+        "X-Signet-Signature": sig,
+        "Content-Type": "application/json",
+    }
+
+
+class TestTsIdentity(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="signet_ts_identity_")
+        root = Path(self._td.name)
+        self.home = root / "home"
+        self.ws = root / "ws"
+        self.ws.mkdir()
+        self.token = secrets.token_hex(32)
+        self.key_a = Ed25519PrivateKey.generate()
+        self.key_b = Ed25519PrivateKey.generate()
+        self.allowlist_path = root / "allowlist.json"
+        self.allowlist_path.write_text(
+            json.dumps(
+                {
+                    "nodes": [
+                        {
+                            "node": NODE_A,
+                            "node_id": NODE_A_ID,
+                            "public_key": _pub_b64(self.key_a),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._orig_run_whois = ts_identity._run_whois
+        ts_identity._run_whois = _fake_run_whois  # type: ignore[assignment]
+        ts_identity.clear_whois_cache()
+
+    def tearDown(self) -> None:
+        ts_identity._run_whois = self._orig_run_whois  # type: ignore[assignment]
+        ts_identity.clear_whois_cache()
+        self._td.cleanup()
+
+    def _make_app(self, **flag_overrides: str) -> Starlette:
+        env = {
+            "SIGNET_TOKEN": self.token,
+            "SIGNET_WORKSPACE_ROOT": str(self.ws),
+            "SIGNET_SECURITY_PROFILE": "power",
+            "SIGNET_PORT": "18787",
+            "SIGNET_ALLOW_DESKTOP_HANDOFF": "0",
+            "SIGNET_ALLOW_SETUP_UI": "0",
+            "SIGNET_TRUSTED_PROXY_HOPS": "1",
+            "SIGNET_IDENTITY_AUTH": "1",
+            "SIGNET_OAUTH_ENABLED": "0",
+            "SIGNET_MASTER_TOKEN_ENABLED": "0",
+            "SIGNET_ALLOWLIST_PATH": str(self.allowlist_path),
+        }
+        env.update(flag_overrides)
+        return server.create_app(home_dir=self.home, env_overrides=env)
+
+    def _mcp_initialize(self, app, headers, *, client=("127.0.0.1", 54321)):
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        return asyncio.run(
+            _asgi_request(app, "POST", "/mcp", body=body, headers=headers, client=client)
+        )
+
+    def _signed_initialize(self, app, *, node=NODE_A, key=None, ip=IP_A,
+                           timestamp=None, client=("127.0.0.1", 54321),
+                           headers_extra=None):
+        key = key if key is not None else self.key_a
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        headers = _signed_headers(key, node, "POST", "/mcp", body, timestamp=timestamp)
+        headers["X-Forwarded-For"] = ip
+        if headers_extra:
+            headers.update(headers_extra)
+        return self._mcp_initialize(app, headers, client=client), body
+
+    def test_allowlisted_node_passes_initialize(self) -> None:
+        app = self._make_app()
+        (status, _hdrs, raw), _body = self._signed_initialize(app)
+        self.assertEqual(status, 200, raw[:300])
+        obj = json.loads(raw.decode("utf-8"))
+        self.assertEqual(obj["result"]["serverInfo"]["name"], "signet")
+
+    def test_allowlisted_node_tools_list_24(self) -> None:
+        app = self._make_app()
+        (status, hdrs, raw), _body = self._signed_initialize(app)
+        self.assertEqual(status, 200, raw[:300])
+        session = hdrs.get("mcp-session-id", "")
+        payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+        body = json.dumps(payload).encode("utf-8")
+        headers = _signed_headers(self.key_a, NODE_A, "POST", "/mcp", body)
+        headers["X-Forwarded-For"] = IP_A
+        if session:
+            headers["Mcp-Session-Id"] = session
+        status, _h2, raw2 = asyncio.run(
+            _asgi_request(app, "POST", "/mcp", body=body, headers=headers)
+        )
+        self.assertEqual(status, 200, raw2[:300])
+        obj = json.loads(raw2.decode("utf-8"))
+        tools = obj["result"]["tools"]
+        self.assertEqual(len(tools), 24, [t["name"] for t in tools])
+
+    def test_non_allowlisted_node_403(self) -> None:
+        app = self._make_app()
+        (status, _h, raw), _b = self._signed_initialize(
+            app, node=NODE_B, key=self.key_b, ip=IP_B
+        )
+        self.assertEqual(status, 403, raw[:300])
+
+    def test_bad_signature_403(self) -> None:
+        app = self._make_app()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        headers = _signed_headers(self.key_a, NODE_A, "POST", "/mcp", body)
+        # Corrupt the signature (flip the last base64 char to a different valid one).
+        bad = headers["X-Signet-Signature"]
+        headers["X-Signet-Signature"] = bad[:-1] + ("A" if bad[-1] != "A" else "B")
+        headers["X-Forwarded-For"] = IP_A
+        status, _h, raw = self._mcp_initialize(app, headers)
+        self.assertEqual(status, 403, raw[:300])
+
+    def test_stale_timestamp_rejected(self) -> None:
+        app = self._make_app()
+        (status, _h, raw), _b = self._signed_initialize(
+            app, timestamp=int(time.time()) - 300
+        )
+        self.assertEqual(status, 403, raw[:300])
+
+    def test_missing_identity_headers_401(self) -> None:
+        app = self._make_app()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        status, _h, raw = self._mcp_initialize(
+            app, {"Content-Type": "application/json"}
+        )
+        self.assertEqual(status, 401, raw[:300])
+
+    def test_xff_spoof_from_non_loopback_rejected(self) -> None:
+        app = self._make_app()
+        # TCP peer is a public IP, so X-Forwarded-For must NOT be trusted;
+        # _client_ip returns the peer, whois fails for it, request denied.
+        (status, _h, raw), _b = self._signed_initialize(
+            app, client=("8.8.8.8", 1234)
+        )
+        self.assertIn(status, (401, 403), raw[:300])
+
+    def test_whois_failure_denied(self) -> None:
+        app = self._make_app()
+        (status, _h, raw), _b = self._signed_initialize(app, ip=IP_WHOIS_FAIL)
+        self.assertEqual(status, 403, raw[:300])
+
+    def test_whois_node_mismatch_denied(self) -> None:
+        app = self._make_app()
+        # Valid signature for node A, but the source IP resolves to node B.
+        (status, _h, raw), _b = self._signed_initialize(app, ip=IP_B)
+        self.assertEqual(status, 403, raw[:300])
+
+    def test_oauth_routes_disabled(self) -> None:
+        app = self._make_app()
+
+        async def _run() -> None:
+            async with _asgi_lifespan(app):
+                s1, _h1, _r1 = await _asgi_request(app, "GET", "/.well-known/oauth-protected-resource")
+                s2, _h2, _r2 = await _asgi_request(
+                    app, "POST", "/oauth/token", body=b"{}", headers={"Content-Type": "application/json"}
+                )
+                s3, _h3, _r3 = await _asgi_request(app, "GET", "/oauth/authorize")
+                return s1, s2, s3
+
+        s1, s2, s3 = asyncio.run(_run())
+        self.assertEqual(s1, 404)
+        self.assertEqual(s2, 404)
+        self.assertEqual(s3, 404)
+
+    def test_local_allowlist_endpoints_and_legacy_gating(self) -> None:
+        app = self._make_app()
+        csrf = app.state.ctx.local_ui_csrf
+        self.assertTrue(csrf)
+        ui_headers = {
+            "Origin": "http://127.0.0.1:18787",
+            "X-Signet-UI-CSRF": csrf,
+            "Content-Type": "application/json",
+        }
+
+        def local_post(path, payload, headers=None):
+            body = json.dumps(payload).encode("utf-8")
+            return asyncio.run(
+                _asgi_request(app, "POST", path, body=body, headers=headers or ui_headers)
+            )
+
+        # Overview carries identity info.
+        status, _h, raw = asyncio.run(_asgi_request(app, "GET", "/_local/api/overview"))
+        self.assertEqual(status, 200, raw[:300])
+        overview = json.loads(raw.decode("utf-8"))
+        self.assertTrue(overview["identity_auth_enabled"])
+        self.assertFalse(overview["oauth_enabled"])
+        self.assertFalse(overview["master_token_enabled"])
+        self.assertEqual([n["name"] for n in overview["allowlist_nodes"]], [NODE_A])
+        self.assertEqual(overview["identity"]["allowlist_nodes"][0]["node_id"], NODE_A_ID)
+
+        # Mutating without CSRF is rejected.
+        status, _h, raw = local_post(
+            "/_local/api/allowlist/add",
+            {"node": NODE_B, "node_id": NODE_B_ID, "public_key": _pub_b64(self.key_b)},
+            headers={"Origin": "http://127.0.0.1:18787", "Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 403, raw[:300])
+
+        # Validation: bad node name and bad public key.
+        status, _h, _raw = local_post(
+            "/_local/api/allowlist/add",
+            {"node": "bad node!", "public_key": _pub_b64(self.key_b)},
+        )
+        self.assertEqual(status, 400)
+        status, _h, _raw = local_post(
+            "/_local/api/allowlist/add",
+            {"node": NODE_B, "public_key": "not-base64!!"},
+        )
+        self.assertEqual(status, 400)
+        status, _h, _raw = local_post(
+            "/_local/api/allowlist/add",
+            {"node": NODE_B, "public_key": base64.b64encode(b"short").decode("ascii")},
+        )
+        self.assertEqual(status, 400)
+
+        # Add node B; file is 0600 and the running app picks it up (mtime reload).
+        status, _h, raw = local_post(
+            "/_local/api/allowlist/add",
+            {"node": NODE_B, "node_id": NODE_B_ID, "public_key": _pub_b64(self.key_b)},
+        )
+        self.assertEqual(status, 200, raw[:300])
+        self.assertFalse(json.loads(raw.decode("utf-8"))["updated"])
+        self.assertEqual(self.allowlist_path.stat().st_mode & 0o777, 0o600)
+        (status, _h, raw), _b = self._signed_initialize(app, node=NODE_B, key=self.key_b, ip=IP_B)
+        self.assertEqual(status, 200, raw[:300])
+
+        # Adding an existing node updates it.
+        status, _h, raw = local_post(
+            "/_local/api/allowlist/add",
+            {"node": NODE_B, "node_id": NODE_B_ID, "public_key": _pub_b64(self.key_b)},
+        )
+        self.assertEqual(status, 200, raw[:300])
+        self.assertTrue(json.loads(raw.decode("utf-8"))["updated"])
+
+        # Removing a missing node is a clean 404.
+        status, _h, _raw = local_post(
+            "/_local/api/allowlist/remove", {"node": "missing.example.ts.net"}
+        )
+        self.assertEqual(status, 404)
+
+        # Remove node B; signed requests from it are denied again without restart.
+        status, _h, raw = local_post("/_local/api/allowlist/remove", {"node": NODE_B})
+        self.assertEqual(status, 200, raw[:300])
+        (status, _h, raw), _b = self._signed_initialize(app, node=NODE_B, key=self.key_b, ip=IP_B)
+        self.assertEqual(status, 403, raw[:300])
+
+        # Legacy OAuth / master-token UI endpoints are 404 while flags are off.
+        for path in (
+            "/_local/api/oauth/pairing-code",
+            "/_local/api/oauth/grants/some-family/alias",
+            "/_local/api/oauth/grants/some-family/revoke",
+            "/_local/api/oauth/revoke",
+            "/_local/api/token",
+        ):
+            status, _h, raw = local_post(path, {})
+            self.assertEqual(status, 404, f"{path}: {raw[:200]}")
+
+    def test_master_token_denied_when_flag_off(self) -> None:
+        app = self._make_app()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        status, _h, raw = self._mcp_initialize(
+            app, {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        )
+        self.assertEqual(status, 401, raw[:300])
+
+    def test_master_token_allowed_when_flag_on(self) -> None:
+        app = self._make_app(SIGNET_MASTER_TOKEN_ENABLED="1")
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        status, _h, raw = self._mcp_initialize(
+            app, {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        )
+        self.assertEqual(status, 200, raw[:300])
+
+
+if __name__ == "__main__":
+    unittest.main()

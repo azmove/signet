@@ -1,0 +1,37 @@
+# 密钥与运行状态，绝不进仓库
+signet.env
+.env
+*.env
+!*.example
+!templates/*.env.example
+config.yaml
+cloudflared.yml
+.ripgreprc
+state/
+logs/
+bin/
+generated/
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.pid
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# 虚拟环境与构建产物（uv tool install/run 可再生）
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# 真实白名单与私钥，绝不进仓库
+allowlist.json
+*.key
+*.pem
+keys/

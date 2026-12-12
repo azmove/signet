@@ -1,0 +1,2211 @@
+#!/usr/bin/env python3
+"""
+Execution policy, subprocess environment allowlist, safe binary resolution,
+allowlisted command builders, process-tree cleanup, and output formatting.
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import threading
+from typing import Any
+import weakref
+
+from starlette.responses import JSONResponse
+
+from . import code_tools
+from . import config as cfg
+from .context import (
+    MAX_OUTPUT_CHARS,
+    MAX_SYNC_PROC_BUF_BYTES,
+    GatewayContext,
+    validate_extra_path_entries,
+)
+from .security import (
+    DENIED_DIR_NAMES,
+    DENIED_NAME_GLOBS,
+    SECRET_CONFIG_GLOBS,
+    GatewayPermissionError,
+    _active_write_protected_root_files,
+    _get_mount_mode,
+    _is_link_or_junction,
+    _is_sensitive_path,
+    _resolve_relative_to_cwd,
+    _resolve_relative_to_cwd_with_root,
+)
+
+ALLOWED_ENV_KEYS = frozenset(
+    {
+        # OS core
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "SYSTEMDRIVE",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "PROGRAMDATA",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+        "USERNAME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "COLORTERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        # Toolchains & runtime hygiene
+        "GOPATH",
+        "GOROOT",
+        "GOMODCACHE",
+        "GOCACHE",
+        "GOPROXY",
+        "GOSUMDB",
+        "CGO_ENABLED",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUST_BACKTRACE",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYENV_ROOT",
+        "NVM_DIR",
+        "VOLTA_HOME",
+        "BUN_INSTALL",
+        "FNM_DIR",
+        "NODE_PATH",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "CI",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "NO_PROXY",
+    }
+)
+PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
+SECRET_ENV_SUBSTRINGS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH_SOCK")
+NEVER_PASSTHROUGH_PREFIXES = ("SIGNET_TOKEN", "LOCAL_SHELL_MCP_", "SIGNET_ENV_FILE")
+
+
+def parse_env_passthrough_raw(raw: str) -> set[str]:
+    if not raw:
+        return set()
+    keys: set[str] = set()
+    for item in re.split(r"[;,\s]+", raw):
+        k = item.strip().upper()
+        if not k or any(k.startswith(p) for p in NEVER_PASSTHROUGH_PREFIXES):
+            continue
+        keys.add(k)
+    return keys
+
+
+def _parse_env_passthrough(home_dir: Path | None = None) -> set[str]:
+    raw = cfg.get_setting("SIGNET_ENV_PASSTHROUGH", "", home=home_dir)
+    return parse_env_passthrough_raw(raw)
+
+
+def _find_safe_exec(ctx: GatewayContext, names: tuple[str, ...], tool_label: str) -> str:
+    ws = ctx.get_workspace_root()
+    found = cfg.find_executable_safe(names, exclude_dirs=(ws,))
+    if found:
+        return found
+    raise RuntimeError(f"Executable for '{tool_label}' ({', '.join(names)}) not found on safe PATH")
+
+
+def _safe_subprocess_env(
+    ctx: GatewayContext,
+    *,
+    for_internal_tool: bool = False,
+    base_root: Path | None = None,
+    caller_author: str = "",
+) -> dict[str, str]:
+    ws = ctx.get_workspace_root()
+    eff_root = base_root if base_root is not None else ws
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if any(ku.startswith(p) for p in NEVER_PASSTHROUGH_PREFIXES):
+            continue
+        if ku in PROXY_ENV_KEYS:
+            if "@" in v:
+                continue
+            env[k] = v
+            continue
+        if ku in ctx.env_passthrough_keys:
+            env[k] = v
+            continue
+        if ku in ALLOWED_ENV_KEYS:
+            if any(sub in ku for sub in SECRET_ENV_SUBSTRINGS):
+                continue
+            env[k] = v
+
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["SIGNET_WORKSPACE_ROOT"] = str(ws)
+    env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    if os.name == "nt":
+        env["POWERSHELL_UPDATECHECK"] = "Off"
+        env["POWERSHELL_TELEMETRY_OPTOUT"] = "1"
+    if eff_root.parent != eff_root:
+        env["GIT_CEILING_DIRECTORIES"] = str(eff_root.parent.resolve())
+
+    if for_internal_tool:
+        env["SIGNET_HOME"] = str(ctx.home_dir)
+        env["SIGNET_GATEWAY_MODE"] = "1"
+        env["SIGNET_WT_BASE_ROOT"] = str(eff_root.resolve())
+        git_bin = cfg.find_executable_safe(("git.exe", "git") if os.name == "nt" else ("git",), exclude_dirs=(ws,))
+        if git_bin:
+            env["SIGNET_GIT_BIN"] = git_bin
+            env["SIGNET_GIT_EXE"] = git_bin
+
+    clean_author = str(caller_author or "").strip()
+    if clean_author and not any(ch in clean_author for ch in ("\x00", "\r", "\n")):
+        env["SIGNET_CALLER_AUTHOR"] = clean_author[:64]
+
+    real_rg = cfg.find_real_rg(ctx.bin_dir)
+    if real_rg:
+        env["SIGNET_REAL_RG_PATH"] = real_rg
+    shim_rg = ctx.bin_dir / ("rg.exe" if os.name == "nt" else "rg")
+    if shim_rg.is_file():
+        env["PATH"] = f"{ctx.bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    if ctx.extra_path_dirs:
+        live_valid, _ = validate_extra_path_entries(
+            ctx.extra_path_dirs,
+            workspace_root=ws,
+            extra_mounts=ctx.runtime.get_extra_mounts(),
+            home_dir=ctx.home_dir,
+        )
+        if live_valid:
+            cur_path_raw = env.get("PATH", "")
+            parts = [p for p in cur_path_raw.split(os.pathsep) if p] if cur_path_raw else []
+            seen_norm: set[str] = set()
+            for existing in parts:
+                cleaned = existing.strip().strip('"').rstrip("\\/")
+                if cleaned:
+                    seen_norm.add(os.path.normcase(cleaned) if os.name == "nt" else cleaned)
+            for extra_dir in live_valid:
+                norm_extra = extra_dir.rstrip("\\/")
+                key = os.path.normcase(norm_extra) if os.name == "nt" else norm_extra
+                if key not in seen_norm:
+                    parts.append(extra_dir)
+                    seen_norm.add(key)
+            env["PATH"] = os.pathsep.join(parts)
+    rg_cfg = ctx.home_dir / ".ripgreprc"
+    if rg_cfg.is_file():
+        env["RIPGREP_CONFIG_PATH"] = str(rg_cfg)
+    return env
+
+
+MAX_REPO_MERGE_LOCKS = 256
+_REPO_MERGE_LOCKS_GUARD = threading.Lock()
+_REPO_MERGE_LOCKS: collections.OrderedDict[tuple[int, str], threading.Lock] = collections.OrderedDict()
+_REPO_MERGE_LOCK_FINALIZERS: dict[int, weakref.finalize] = {}
+
+
+def _cleanup_ctx_merge_locks(ctx_id: int) -> None:
+    with _REPO_MERGE_LOCKS_GUARD:
+        _REPO_MERGE_LOCK_FINALIZERS.pop(ctx_id, None)
+        stale = [k for k in _REPO_MERGE_LOCKS if k[0] == ctx_id]
+        for k in stale:
+            _REPO_MERGE_LOCKS.pop(k, None)
+
+
+def get_repo_merge_lock(ctx: GatewayContext | None, repo_path: Path | str) -> threading.Lock:
+    """Return a bounded per-(ctx, repo) Lock to serialize concurrent `wt merge` operations."""
+    p = repo_path if isinstance(repo_path, Path) else Path(str(repo_path))
+    norm_repo = os.path.normcase(str(p.resolve(strict=False)))
+    ctx_id = id(ctx) if ctx is not None else 0
+    key = (ctx_id, norm_repo)
+    with _REPO_MERGE_LOCKS_GUARD:
+        if ctx is not None and ctx_id not in _REPO_MERGE_LOCK_FINALIZERS:
+            try:
+                _REPO_MERGE_LOCK_FINALIZERS[ctx_id] = weakref.finalize(ctx, _cleanup_ctx_merge_locks, ctx_id)
+            except TypeError:
+                pass
+        lock = _REPO_MERGE_LOCKS.get(key)
+        if lock is not None:
+            _REPO_MERGE_LOCKS.move_to_end(key)
+            return lock
+        lock = threading.Lock()
+        _REPO_MERGE_LOCKS[key] = lock
+        if len(_REPO_MERGE_LOCKS) > MAX_REPO_MERGE_LOCKS:
+            for old_key in list(_REPO_MERGE_LOCKS.keys()):
+                if len(_REPO_MERGE_LOCKS) <= MAX_REPO_MERGE_LOCKS:
+                    break
+                if old_key == key:
+                    continue
+                old_lock = _REPO_MERGE_LOCKS.get(old_key)
+                if old_lock is not None and not old_lock.locked():
+                    _REPO_MERGE_LOCKS.pop(old_key, None)
+        return lock
+
+
+def extract_wt_merge_repo_from_argv(argv: list[str]) -> Path | None:
+    """Extract the resolved repository Path from a built `wt merge` argv (or None if not `wt merge`)."""
+    if len(argv) < 4:
+        return None
+    if Path(argv[1]).name.lower() != "wt.py" or argv[2] != "merge":
+        return None
+    i = 3
+    after_dd = False
+    while i < len(argv):
+        tok = argv[i]
+        if after_dd:
+            return Path(tok)
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if tok == "--session":
+            i += 2
+            continue
+        if tok.startswith("--session=") or tok in ("--abort-on-conflict", "--force"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return Path(tok)
+    return None
+
+
+def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
+    if tool == "rg":
+        return True
+    if tool == "session_sync":
+        return bool(args) and args[0] in ("list", "resume")
+    if tool == "wt":
+        return bool(args) and args[0] in ("list", "diff")
+    if tool == "git":
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-"):
+            tok = args[idx]
+            if tok == "--no-pager":
+                idx += 1
+            elif tok == "-C":
+                idx += 2
+            elif tok.startswith("-C") and len(tok) > 2:
+                idx += 1
+            else:
+                return False
+        if idx >= len(args):
+            return False
+        sub = args[idx]
+        if sub not in ("status", "diff", "log", "show", "rev-parse", "ls-files", "branch", "blame", "grep", "reflog"):
+            return False
+        if sub == "reflog":
+            for tok in args[idx + 1 :]:
+                if tok == "--":
+                    break
+                if tok.startswith("-"):
+                    continue
+                if tok.lower() in ("expire", "delete"):
+                    return False
+                break
+        if sub == "branch":
+            mutating_branch_flags = {
+                "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
+                "--set-upstream-to", "--unset-upstream",
+            }
+            for tok in args[idx + 1 :]:
+                low = tok.lower()
+                if tok in mutating_branch_flags or any(low.startswith(f + "=") for f in mutating_branch_flags):
+                    return False
+                if not tok.startswith("-"):
+                    return False
+        return True
+    return False
+
+
+_PURE_SLEEP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:start-sleep|sleep)\s+(?:-(?:seconds|s|milliseconds|m)\s+)?\d+(?:\.\d+)?(?:\s*[smhd])?\s*$", re.IGNORECASE),
+    re.compile(r"^timeout(?:\.exe)?\s+(?:/t\s+\d+|\d+)(?:\s+/nobreak)?(?:\s*(?:>\s*(?:nul|/dev/null)|2>&1))*\s*$", re.IGNORECASE),
+    re.compile(
+        r"^ping(?:\.exe)?\s+(?:(?:-n|-c)\s+\d+\s+(?:127\.0\.0\.1|localhost|::1)|(?:127\.0\.0\.1|localhost|::1)\s+(?:-n|-c)\s+\d+)\s*(?:>\s*(?:nul|/dev/null)(?:\s*2>&1)?|2>&1\s*>\s*(?:nul|/dev/null))\s*$",
+        re.IGNORECASE,
+    ),
+)
+_PURE_PY_SLEEP_RE = re.compile(
+    r"^(?:&\s*)?[\"']?(?:python|python3|py)(?:\.exe)?[\"']?\s+-c\s+[\"']\s*import\s+time\s*;\s*time\.sleep\(\s*\d+(?:\.\d+)?\s*\)\s*[\"']\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_pure_sleep_command(command: str) -> bool:
+    """Return True ONLY for pure no-op sleep commands (compound commands with chained work stay allowed)."""
+    s = (command or "").strip()
+    if not s:
+        return False
+    if "\n" in s or "\r" in s or "|" in s or "&&" in s or "`" in s or "$(" in s:
+        return False
+    if _PURE_PY_SLEEP_RE.fullmatch(s):
+        return True
+    if ";" in s:
+        return False
+    return any(pat.fullmatch(s) for pat in _PURE_SLEEP_PATTERNS)
+
+
+GIT_ALLOWED_SUBCOMMANDS = {
+    "status", "diff", "log", "show", "branch", "rev-parse", "ls-files",
+    "blame", "grep", "reflog",
+    "add", "commit", "checkout", "switch", "restore", "stash", "merge", "worktree",
+    "fetch", "pull", "mv", "rm", "cherry-pick", "tag",
+}
+GIT_PROTECTED_PUSH_BRANCHES = frozenset({"main", "master"})
+GIT_FORBIDDEN_LONG_FLAGS = (
+    "--force",
+    "--exec-path",
+    "--exec",
+    "--git-dir",
+    "--work-tree",
+    "--config-env",
+    "--upload-pack",
+    "--receive-pack",
+    "--output",
+    "--no-index",
+    "--ext-diff",
+    "--textconv",
+    "--global",
+    "--system",
+    "--file",
+    "--template",
+    "--separate-git-dir",
+    "--open-files-in-pager",
+)
+GIT_VALUE_SKIP_BY_SUBCMD: dict[str, set[str]] = {
+    "commit": {"-m", "--message"},
+    "merge": {"-m", "--message"},
+    "stash": {"-m", "--message"},
+    "tag": {"-m", "--message"},
+    "grep": {"-e"},
+    "log": {"--grep", "-S", "-G"},
+    "show": {"--grep", "-S", "-G"},
+    "diff": {"--grep", "-S", "-G"},
+}
+GIT_SENSITIVE_ADD_EXCLUDES = (
+    ":(exclude).env",
+    ":(exclude).env.*",
+    ":(exclude)*.env",
+    ":(exclude).envrc",
+    ":(exclude)*.pem",
+    ":(exclude)*.key",
+    ":(exclude)*.ppk",
+    ":(exclude)*.p12",
+    ":(exclude)*.pfx",
+    *(f":(exclude){pat}" for pat in SECRET_CONFIG_GLOBS),
+    ":(exclude)id_rsa*",
+    ":(exclude)id_ed25519*",
+    ":(exclude)id_ecdsa*",
+    ":(exclude).npmrc",
+    ":(exclude).pypirc",
+    ":(exclude).netrc",
+    ":(exclude)_netrc",
+    ":(exclude)mcp_config.json",
+)
+NPM_BUN_ALLOWED_SCRIPTS = {"test", "build", "typecheck", "lint", "check", "verify", "verify:js", "verify:all"}
+_SAFE_PKG_SCRIPT_RE = re.compile(r"^[A-Za-z0-9:._-]{1,64}$")
+
+
+def _build_rg_deny_iglobs() -> list[str]:
+    flags: list[str] = []
+    for d in sorted(DENIED_DIR_NAMES | {"node_modules"}):
+        flags.extend(["--iglob", f"!**/{d}/**", "--iglob", f"!{d}/**", "--iglob", f"!**/{d}"])
+    extra_secret_globs = (
+        "*.properties",
+        "*.jks",
+        "*.keystore",
+        "*.kdbx",
+        "*.cred",
+        "*.secret",
+        "*.secrets",
+        "*secret*.txt",
+        "*secret*.bak",
+        "*secret*.csv",
+        "*credential*.txt",
+        "*credential*.bak",
+        "*credential*.csv",
+        "*password*.txt",
+        "*password*.bak",
+        "*password*.csv",
+        "passwords.*",
+        "tokens.txt",
+        "api_keys.txt",
+    )
+    for pat in (*DENIED_NAME_GLOBS, *SECRET_CONFIG_GLOBS, *extra_secret_globs, "mcp_config.json", ".git-credentials"):
+        if pat == ".git":
+            continue
+        flags.extend(["--iglob", f"!{pat}"])
+    return flags
+
+
+_RG_DENY_IGLOBS = _build_rg_deny_iglobs()
+
+_RG_BOOL_SHORT = frozenset("incvlsSwFoHUPaqxbN")
+_RG_VAL_SHORT = frozenset("CABgtTemM")
+_RG_BOOL_LONG = frozenset(
+    {
+        "--ignore-case",
+        "--smart-case",
+        "--case-sensitive",
+        "--line-number",
+        "--no-line-number",
+        "--count",
+        "--count-matches",
+        "--files",
+        "--files-with-matches",
+        "--files-without-match",
+        "--fixed-strings",
+        "--word-regexp",
+        "--line-regexp",
+        "--invert-match",
+        "--only-matching",
+        "--hidden",
+        "--no-ignore",
+        "--no-ignore-vcs",
+        "--multiline",
+        "--multiline-dotall",
+        "--pcre2",
+        "--vimgrep",
+        "--stats",
+        "--quiet",
+        "--with-filename",
+        "--no-heading",
+        "--text",
+        "--trim",
+        "--passthru",
+        "--sort-files",
+        "--no-messages",
+    }
+)
+_RG_VAL_LONG = frozenset(
+    {
+        "--glob",
+        "--iglob",
+        "--glob-not",
+        "--type",
+        "--type-not",
+        "--regexp",
+        "--context",
+        "--after-context",
+        "--before-context",
+        "--max-count",
+        "--max-depth",
+        "--max-columns",
+        "--max-filesize",
+        "--sort",
+        "--sortr",
+        "--encoding",
+        "--color",
+        "--context-separator",
+    }
+)
+
+
+def _find_rg_exec(ctx: GatewayContext) -> str | None:
+    shim = ctx.bin_dir / ("rg.exe" if os.name == "nt" else "rg")
+    if shim.is_file():
+        return str(shim)
+    return cfg.find_real_rg(ctx.bin_dir)
+
+
+def _resolve_rg_exec(ctx: GatewayContext) -> str:
+    found = _find_rg_exec(ctx)
+    if found:
+        return found
+    raise RuntimeError(
+        "ripgrep (rg) not found on PATH; use POST /v1/files/search which includes a built-in Python fallback."
+    )
+
+
+def _is_inside_workspace_git_repo(
+    ctx: GatewayContext,
+    start_dir: Path,
+    *,
+    base_root: Path | None = None,
+) -> bool:
+    cur = start_dir.resolve()
+    ws = (base_root if base_root is not None else ctx.get_workspace_root()).resolve()
+    while True:
+        if (cur / ".git").exists():
+            return True
+        if cur == ws or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def _validate_git_path_arg(
+    ctx: GatewayContext,
+    arg: str,
+    effective_cwd: Path,
+    *,
+    for_write: bool = False,
+    allow_rev_colon: bool = True,
+    base_root: Path | None = None,
+) -> None:
+    s = arg.strip()
+    if not s:
+        return
+    if s.lower() in ("nul", "/dev/null"):
+        raise GatewayPermissionError(
+            f"git external null-device argument blocked: {arg}",
+            hint="External paths and NUL//dev/null are blocked in git diff to prevent implicit --no-index reads.",
+        )
+    if s.startswith(("/", "\\")):
+        raise GatewayPermissionError(
+            f"git absolute path not allowed: {arg}",
+            hint="Use relative paths inside WORKSPACE_ROOT.",
+        )
+    if len(s) >= 2 and s[0].isalpha() and s[1] == ":":
+        raise GatewayPermissionError(
+            f"git drive-qualified path not allowed: {arg}",
+            hint="Use relative paths inside WORKSPACE_ROOT.",
+        )
+    if ".." in s.replace("\\", "/").split("/"):
+        raise GatewayPermissionError(
+            f"git path traversal not allowed: {arg}",
+            hint="Keep git path arguments within WORKSPACE_ROOT without '..' traversal.",
+        )
+    if allow_rev_colon and ":" in s:
+        if s.startswith(":("):
+            inner = s.split(")", 1)[1] if ")" in s else ""
+            if inner:
+                _validate_git_path_arg(
+                    ctx, inner, effective_cwd, for_write=for_write, allow_rev_colon=False, base_root=base_root
+                )
+            return
+        _, path_part = s.split(":", 1)
+        if path_part:
+            if path_part.startswith(("/", "\\")) or ".." in path_part.replace("\\", "/").split("/"):
+                raise GatewayPermissionError(
+                    f"git revision pathspec not allowed: {arg}",
+                    hint="Keep git revision pathspecs relative and inside WORKSPACE_ROOT.",
+                )
+            _resolve_relative_to_cwd(ctx, path_part, effective_cwd, for_write=for_write, must_exist=False)
+        return
+    if allow_rev_colon and "/" not in s and "\\" not in s and ":" not in s and (s.endswith("...") or s.endswith("..")):
+        ref_base = s.rstrip(".")
+        if ref_base and not _is_sensitive_path(ctx, effective_cwd / ref_base, ref_base, base_root=base_root):
+            return
+    _resolve_relative_to_cwd(ctx, s, effective_cwd, for_write=for_write, must_exist=False)
+
+
+def _active_git_allowed_subcommands(ctx: GatewayContext) -> set[str]:
+    allowed = set(GIT_ALLOWED_SUBCOMMANDS)
+    if ctx.runtime.get_security_profile() == "power":
+        allowed.add("push")
+    return allowed
+
+
+def _is_git_ref_protected_branch(ref: str) -> bool:
+    s = ref.strip().lstrip("+")
+    if ":" in s:
+        _, s = s.rsplit(":", 1)
+    if s.startswith("refs/heads/"):
+        s = s[len("refs/heads/") :]
+    return s.lower() in GIT_PROTECTED_PUSH_BRANCHES
+
+
+def _build_git_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    *,
+    base_root: Path | None = None,
+    root_prefix: str = "",
+) -> tuple[list[str], Path, Path]:
+    effective_cwd = cwd_resolved
+    active_root = base_root if base_root is not None else ctx.get_workspace_root()
+    active_prefix = root_prefix
+    idx = 0
+    c_count = 0
+    while idx < len(args) and args[idx].startswith("-"):
+        tok = args[idx]
+        if tok == "--no-pager":
+            idx += 1
+            continue
+        if tok == "-C" or (tok.startswith("-C") and len(tok) > 2):
+            c_count += 1
+            if c_count > 2:
+                raise GatewayPermissionError(
+                    "Too many leading git -C flags (max 2)",
+                    hint="Pass cwd in the JSON payload or use at most 2 leading -C <subdir> flags inside WORKSPACE_ROOT.",
+                )
+            if tok == "-C":
+                if idx + 1 >= len(args):
+                    raise ValueError("git -C requires a directory argument")
+                target_dir = args[idx + 1]
+                idx += 2
+            else:
+                target_dir = tok[2:]
+                idx += 1
+            dir_res, _, dir_root, dir_prefix = _resolve_relative_to_cwd_with_root(
+                ctx, target_dir, effective_cwd, for_write=False, must_exist=True, reject_links=True
+            )
+            if not dir_res.is_dir():
+                raise ValueError(f"git -C target is not a directory: {target_dir}")
+            effective_cwd = dir_res
+            active_root = dir_root
+            active_prefix = dir_prefix
+            continue
+        raise GatewayPermissionError(
+            f"git leading option not allowed: {tok}",
+            hint="Only leading -C <in-workspace-dir> and --no-pager are allowed before the git subcommand.",
+        )
+
+    rest = args[idx:]
+    allowed_subs = _active_git_allowed_subcommands(ctx)
+    if not rest or rest[0] not in allowed_subs:
+        raise GatewayPermissionError(
+            f"git subcommand not allowed: {rest[0] if rest else '(missing)'}",
+            hint=f"Allowed git subcommands: {', '.join(sorted(allowed_subs))}.",
+        )
+
+    subcmd = rest[0]
+    sub_args = rest[1:]
+
+    # Enforce :ro mount on mutating git subcommands (including after -C navigation)
+    if active_prefix and _get_mount_mode(ctx, active_prefix) == "ro" and not _is_tool_call_readonly("git", rest):
+        raise GatewayPermissionError(
+            f"Mount {active_prefix} is read-only (:ro); mutating git '{subcmd}' is blocked",
+            hint=f"Switch {active_prefix} to Read-Write (:rw) in /ui -> Workspace to run mutating git commands there.",
+        )
+
+    if subcmd == "worktree":
+        if not sub_args or sub_args[0] != "list":
+            raise GatewayPermissionError(
+                f"git worktree action not allowed: {' '.join(sub_args[:2]) or '(missing)'}",
+                hint="Only 'git worktree list' is allowed via tool='git'; use tool='wt' for create/diff/merge/clean.",
+            )
+        for a in sub_args[1:]:
+            if a not in ("--porcelain", "-v", "--verbose", "-z"):
+                raise GatewayPermissionError(
+                    f"git worktree list flag not allowed: {a}",
+                    hint="Use tool='wt' with args ['list', '<repo>'] for full worktree details.",
+                )
+        git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
+        return [
+            git_bin,
+            "--no-pager",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "protocol.ext.allow=never",
+            *rest,
+        ], effective_cwd, active_root
+
+    value_skip_flags = GIT_VALUE_SKIP_BY_SUBCMD.get(subcmd, set())
+    after_dashdash = False
+    skip_next = False
+    non_flag_args: list[str] = []
+    post_dashdash_args: list[str] = []
+    has_broad_add = False
+    push_has_force_with_lease = False
+    push_has_delete = False
+
+    for a in sub_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if after_dashdash:
+            post_dashdash_args.append(a)
+            continue
+        if a == "--":
+            after_dashdash = True
+            continue
+        if a.startswith("-"):
+            low = a.lower()
+            if subcmd == "push" and low == "--mirror":
+                raise GatewayPermissionError(
+                    "git push --mirror is blocked",
+                    hint="Push explicit branch refspecs instead of --mirror (which can delete or overwrite protected branches).",
+                )
+            if subcmd == "push" and (low == "--delete" or low == "-d"):
+                push_has_delete = True
+                continue
+            if subcmd == "push" and (low == "--force-with-lease" or low.startswith("--force-with-lease=")):
+                push_has_force_with_lease = True
+                continue
+            if any(
+                (low.startswith("--force") if f == "--force" else (low == f or low.startswith(f + "=")))
+                for f in GIT_FORBIDDEN_LONG_FLAGS
+            ):
+                raise GatewayPermissionError(
+                    f"git flag not allowed: {a}",
+                    hint="Dangerous git flags (--force, --output, --no-index, --ext-diff, --git-dir, --file, etc.) are blocked.",
+                )
+            if low == "-c" and subcmd not in ("switch", "branch", "commit", "diff", "show"):
+                raise GatewayPermissionError(
+                    f"git flag not allowed: {a}",
+                    hint="Config injection (-c) is blocked.",
+                )
+            if not a.startswith("--"):
+                if a == "-C" or a.startswith("-C"):
+                    raise GatewayPermissionError(
+                        f"git -C must precede the subcommand: {a}",
+                        hint="Put -C <dir> before the git subcommand or use the 'cwd' field.",
+                    )
+                if subcmd in ("commit", "merge", "stash", "tag") and a.startswith("-m") and len(a) > 2:
+                    continue
+                if subcmd in ("log", "show", "diff") and a.startswith(("-S", "-G")) and len(a) > 2:
+                    continue
+                if subcmd == "grep" and a.startswith("-e") and len(a) > 2:
+                    continue
+                short_chars = a[1:]
+                if subcmd == "grep" and "O" in short_chars:
+                    raise GatewayPermissionError(
+                        f"git grep pager execution flag not allowed: {a}",
+                        hint="Flags -O and --open-files-in-pager can launch external programs and are blocked.",
+                    )
+                if any(ch in short_chars for ch in ("f", "F", "D", "B")):
+                    raise GatewayPermissionError(
+                        f"git flag not allowed: {a}",
+                        hint="Destructive/force/file short flags (-f/-F/-D/-B) are blocked; use -d for safe branch deletion.",
+                    )
+                if subcmd == "push" and "d" in short_chars:
+                    push_has_delete = True
+                if subcmd == "add" and any(ch in short_chars for ch in ("A", "u")):
+                    has_broad_add = True
+                if value_skip_flags and (
+                    a in value_skip_flags
+                    or (subcmd in ("commit", "merge", "stash", "tag") and short_chars.endswith("m"))
+                ):
+                    skip_next = True
+            else:
+                if subcmd == "add" and low in ("--all", "--update"):
+                    has_broad_add = True
+                if a in value_skip_flags:
+                    skip_next = True
+        else:
+            non_flag_args.append(a)
+
+    if subcmd == "push":
+        # Block forced refspec '+' on main/master, --force-with-lease on main/master,
+        # refspec deletion ':main', and -d/--delete targeting protected branches.
+        refspecs = non_flag_args[1:] if len(non_flag_args) >= 2 else []
+        for ref in refspecs:
+            if ref.startswith(":") and _is_git_ref_protected_branch(ref):
+                raise GatewayPermissionError(
+                    f"Deleting protected remote branch via refspec is blocked: {ref}",
+                    hint="Deleting main/master on a remote is not allowed.",
+                )
+            if push_has_delete and _is_git_ref_protected_branch(ref):
+                raise GatewayPermissionError(
+                    f"Deleting protected remote branch is blocked: {ref}",
+                    hint="Use git push -d/--delete only on feature branches, never main/master.",
+                )
+            if ref.startswith("+") and _is_git_ref_protected_branch(ref):
+                raise GatewayPermissionError(
+                    f"Force-pushing protected branch is blocked: {ref}",
+                    hint="Force-pushing main/master is not allowed.",
+                )
+            if push_has_force_with_lease and _is_git_ref_protected_branch(ref):
+                raise GatewayPermissionError(
+                    f"Force-pushing protected branch is blocked: {ref}",
+                    hint="Use --force-with-lease only on feature branches, never main/master.",
+                )
+        if push_has_force_with_lease and not refspecs:
+            raise GatewayPermissionError(
+                "git push --force-with-lease requires an explicit non-main/master branch refspec",
+                hint="Specify remote and feature branch explicitly, e.g. ['push', '--force-with-lease', 'origin', 'feat/branch'].",
+            )
+        if push_has_delete and not refspecs:
+            raise GatewayPermissionError(
+                "git push --delete requires an explicit non-main/master branch name",
+                hint="Specify remote and feature branch explicitly, e.g. ['push', '--delete', 'origin', 'feat/branch'].",
+            )
+
+    if subcmd == "diff":
+        if not _is_inside_workspace_git_repo(ctx, effective_cwd, base_root=active_root):
+            raise GatewayPermissionError(
+                "git diff requires cwd inside a git repository under WORKSPACE_ROOT",
+                hint="Pass a repository subdirectory in 'cwd' or leading '-C <repo>'; non-repo diffs are blocked.",
+            )
+        for p_arg in (*non_flag_args, *post_dashdash_args):
+            _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=False, allow_rev_colon=True, base_root=active_root)
+
+    elif subcmd in ("show", "log"):
+        for p_arg in post_dashdash_args:
+            _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=False, allow_rev_colon=False, base_root=active_root)
+        for p_arg in non_flag_args:
+            if ":" in p_arg or p_arg.startswith(("/", "\\")) or ".." in p_arg.replace("\\", "/").split("/"):
+                _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=False, allow_rev_colon=True, base_root=active_root)
+
+    elif subcmd in ("blame", "grep"):
+        for p_arg in post_dashdash_args:
+            _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=False, allow_rev_colon=False, base_root=active_root)
+        if subcmd == "blame":
+            for p_arg in non_flag_args:
+                if (
+                    "/" in p_arg
+                    or "\\" in p_arg
+                    or ".." in p_arg.replace("\\", "/").split("/")
+                    or (effective_cwd / p_arg).exists()
+                ):
+                    _validate_git_path_arg(
+                        ctx, p_arg, effective_cwd, for_write=False, allow_rev_colon=False, base_root=active_root
+                    )
+
+    elif subcmd in ("mv", "rm"):
+        for p_arg in (*non_flag_args, *post_dashdash_args):
+            _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=True, allow_rev_colon=False, base_root=active_root)
+
+    elif subcmd in ("checkout", "restore"):
+        protected_names = _active_write_protected_root_files(ctx)
+        root_protected_present = (
+            not active_prefix
+            and effective_cwd == active_root
+            and any((active_root / nm).exists() for nm in ("AGENTS.md", "ACTIVE_SESSIONS.md", "CLAUDE.md") if nm.lower() in protected_names)
+        )
+        for p_arg in post_dashdash_args:
+            if p_arg in (".", "./") and root_protected_present:
+                raise GatewayPermissionError(
+                    f"git {subcmd} '.' at workspace root could overwrite write-protected governance files",
+                    hint="Specify explicit file/directory paths or run inside a project subdirectory.",
+                )
+            _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=True, allow_rev_colon=False, base_root=active_root)
+        for p_arg in non_flag_args:
+            if p_arg in (".", "./") and root_protected_present:
+                raise GatewayPermissionError(
+                    f"git {subcmd} '.' at workspace root could overwrite write-protected governance files",
+                    hint="Specify explicit file/directory paths or run inside a project subdirectory.",
+                )
+            if (
+                p_arg.lower() in protected_names
+                or p_arg.startswith(("/", "\\"))
+                or ".." in p_arg.replace("\\", "/").split("/")
+                or (effective_cwd / p_arg).exists()
+            ):
+                _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=True, allow_rev_colon=False, base_root=active_root)
+
+    elif subcmd == "add":
+        for p_arg in (*non_flag_args, *post_dashdash_args):
+            if p_arg in (".", "./"):
+                has_broad_add = True
+                continue
+            _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=False, allow_rev_colon=False, base_root=active_root)
+        if has_broad_add:
+            has_pos = bool(non_flag_args or post_dashdash_args)
+            if not has_pos:
+                rest = [*rest, "--", ".", *GIT_SENSITIVE_ADD_EXCLUDES]
+            else:
+                rest = [*rest, *GIT_SENSITIVE_ADD_EXCLUDES]
+
+    if subcmd in ("diff", "show", "log"):
+        rest = [subcmd, "--no-ext-diff", "--no-textconv", *rest[1:]]
+
+    git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
+    return [
+        git_bin,
+        "--no-pager",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "protocol.ext.allow=never",
+        *rest,
+    ], effective_cwd, active_root
+
+
+def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> list[str]:
+    validated_flags: list[str] = []
+    positionals: list[str] = []
+    has_explicit_pattern = False
+    files_mode = False
+    idx = 0
+    after_dashdash = False
+
+    while idx < len(args):
+        a = args[idx]
+        if after_dashdash:
+            positionals.append(a)
+            idx += 1
+            continue
+        if a == "--":
+            after_dashdash = True
+            idx += 1
+            continue
+        if a.startswith("--"):
+            if "=" in a:
+                flag_name, _flag_val = a.split("=", 1)
+                if flag_name not in _RG_VAL_LONG:
+                    raise GatewayPermissionError(
+                        f"rg flag not allowed: {a}",
+                        hint="Flags like --pre, --file, --ignore-file, --follow, and --search-zip are blocked for safety.",
+                    )
+                if flag_name == "--regexp":
+                    has_explicit_pattern = True
+                validated_flags.append(a)
+                idx += 1
+            elif a in _RG_BOOL_LONG:
+                if a == "--files":
+                    files_mode = True
+                validated_flags.append(a)
+                idx += 1
+            elif a in _RG_VAL_LONG:
+                if idx + 1 >= len(args):
+                    raise ValueError(f"rg flag {a} requires a value")
+                if a == "--regexp":
+                    has_explicit_pattern = True
+                validated_flags.extend([a, args[idx + 1]])
+                idx += 2
+            else:
+                raise GatewayPermissionError(
+                    f"rg flag not allowed: {a}",
+                    hint="Use standard search flags (--ignore-case, --glob, --type, --hidden, --no-ignore, -n, -C, -e); -u/--unrestricted/--pre/-I/--json are blocked.",
+                )
+        elif a.startswith("-") and len(a) > 1:
+            chars = a[1:]
+            consumed_next = False
+            for ci, ch in enumerate(chars):
+                if ch in _RG_VAL_SHORT:
+                    if ch == "e":
+                        has_explicit_pattern = True
+                    if ci == len(chars) - 1:
+                        if idx + 1 >= len(args):
+                            raise ValueError(f"rg flag -{ch} requires a value")
+                        validated_flags.extend([a, args[idx + 1]])
+                        consumed_next = True
+                    else:
+                        validated_flags.append(a)
+                    break
+                if ch in _RG_BOOL_SHORT:
+                    continue
+                raise GatewayPermissionError(
+                    f"rg short flag not allowed: {a} (disallowed option '-{ch}')",
+                    hint="Disallowed options include -f (--file), -L (--follow), and -z (--search-zip).",
+                )
+            else:
+                validated_flags.append(a)
+            idx += 2 if consumed_next else 1
+        else:
+            positionals.append(a)
+            idx += 1
+
+    pattern_arg: str | None = None
+    path_args: list[str]
+    if not has_explicit_pattern and not files_mode:
+        if not positionals:
+            raise ValueError("rg requires a search pattern (or --files / -e)")
+        pattern_arg = positionals[0]
+        path_args = positionals[1:]
+    else:
+        path_args = positionals
+
+    validated_paths: list[str] = []
+    for p in path_args:
+        resolved_p, _ = _resolve_relative_to_cwd(ctx, p, cwd_resolved, for_write=False, must_exist=True)
+        validated_paths.append(str(resolved_p))
+
+    dynamic_deny: list[str] = []
+    home_res = ctx.home_dir.resolve(strict=False)
+    for anc in (cwd_resolved.resolve(strict=False), ctx.get_workspace_root().resolve(strict=False)):
+        try:
+            rel_home = home_res.relative_to(anc)
+            rel_home_p = rel_home.as_posix().strip("/")
+            if rel_home_p and rel_home_p != ".":
+                dynamic_deny.extend(["--iglob", f"!{rel_home_p}/**", "--iglob", f"!{rel_home_p}", "--iglob", f"!**/{rel_home_p}/**"])
+        except ValueError:
+            pass
+    if home_res.name and home_res.name not in (".", ".."):
+        dynamic_deny.extend(
+            [
+                "--iglob",
+                f"!**/{home_res.name}/signet.env",
+            ]
+        )
+    if cfg.is_broad_root_dir(cwd_resolved) or cwd_resolved == cwd_resolved.parent:
+        sys_dirs = cfg._OS_TOP_SYSTEM_DIRS_WIN if os.name == "nt" else cfg._OS_TOP_SYSTEM_DIRS_POSIX
+        for sd in sorted(sys_dirs):
+            dynamic_deny.extend(["--iglob", f"!{sd}/**", "--iglob", f"!{sd}"])
+
+    # Place mandatory format flags AFTER user validated_flags so output structure can never be overridden.
+    cmd = [
+        _resolve_rg_exec(ctx),
+        "--max-columns=2048",
+        "--max-columns-preview",
+        *validated_flags,
+        "--with-filename",
+        "--no-heading",
+        "--line-number",
+        "--color=never",
+        *_RG_DENY_IGLOBS,
+        *dynamic_deny,
+        "--",
+    ]
+    if pattern_arg is not None:
+        cmd.append(pattern_arg)
+    cmd.extend(validated_paths)
+    return cmd
+
+
+_RG_MATCH_OR_CTX_RE = re.compile(r"^((?:[A-Za-z]:)?[^\r\n]+?)([:\-])(\d+)\2")
+_RG_COUNT_LINE_RE = re.compile(r"^((?:[A-Za-z]:)?[^:\r\n]+):(\d+)$")
+_RG_COLON_PATH_RE = re.compile(r"^((?:[A-Za-z]:)?[^:\r\n]+):")
+
+
+def filter_rg_sensitive_output(ctx: GatewayContext, cwd_resolved: Path, stdout_text: str) -> str:
+    """Fail-closed post-filter for exec_tool/job_submit rg output (handles match, -C context, count, and --files lines)."""
+    if not stdout_text:
+        return stdout_text
+    kept: list[str] = []
+    base_ws = ctx.get_workspace_root()
+    for line in stdout_text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if not stripped or stripped == "--":
+            kept.append(line)
+            continue
+        if "\x00" in stripped:
+            # Fail-closed on NUL-delimited lines.
+            continue
+        raw_path = ""
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                obj = json.loads(stripped)
+                raw_path = str(((obj.get("data") or {}).get("path") or {}).get("text") or "")
+            except Exception:
+                continue
+            if not raw_path:
+                continue
+        else:
+            m_mc = _RG_MATCH_OR_CTX_RE.match(stripped)
+            if m_mc:
+                raw_path = m_mc.group(1)
+            else:
+                m_cnt = _RG_COUNT_LINE_RE.match(stripped)
+                if m_cnt:
+                    raw_path = m_cnt.group(1)
+                else:
+                    m_col = _RG_COLON_PATH_RE.match(stripped)
+                    if m_col:
+                        raw_path = m_col.group(1)
+                    else:
+                        raw_path = stripped
+        if not raw_path or any(ch in raw_path for ch in ("\x00", '"', "{", "}")):
+            continue
+        try:
+            cand = Path(raw_path)
+            if not cand.is_absolute():
+                cand = cwd_resolved / cand
+            resolved = cand.resolve(strict=False)
+            try:
+                rel_p = resolved.relative_to(base_ws).as_posix()
+            except ValueError:
+                rel_p = raw_path.replace("\\", "/")
+            if _is_sensitive_path(ctx, resolved, rel_p):
+                continue
+        except Exception:
+            # Fail-closed: never leak lines whose path cannot be safely parsed/verified.
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
+    forbidden_long = (
+        "--override-ini",
+        "--basetemp",
+        "--log-file",
+        "--result-log",
+        "--resultlog",
+        "--confcutdir",
+        "--cov-config",
+        "--html",
+        "--self-contained-html",
+        "--debug",
+    )
+    jailed_read_flags = ("-c", "--config-file", "--rootdir")
+    jailed_write_flags = ("--junitxml", "--junit-xml")
+    value_skip = {
+        "-k",
+        "-m",
+        "--maxfail",
+        "--tb",
+        "--capture",
+        "--show-capture",
+        "--durations",
+        "--durations-min",
+        "-n",
+        "--dist",
+        "--cov",
+        "--timeout",
+        "--color",
+        "--verbosity",
+    }
+
+    idx = 0
+    while idx < len(args):
+        a = args[idx]
+        low = a.lower()
+        if (
+            low == "-o"
+            or (low.startswith("-o") and not low.startswith("--"))
+            or any(low == fl or low.startswith(fl + "=") for fl in forbidden_long)
+        ):
+            raise GatewayPermissionError(
+                f"pytest flag not allowed: {a}",
+                hint="Config/plugin/output-path override flags (-o/--override-ini/--basetemp/--log-file/--html) are blocked.",
+            )
+        if (
+            low == "-p"
+            or (low.startswith("-p") and not low.startswith("--"))
+            or low == "--plugins"
+            or low.startswith("--plugins=")
+        ):
+            if low in ("-p", "--plugins"):
+                if idx + 1 >= len(args):
+                    raise ValueError(f"pytest flag {a} requires a value")
+                val = args[idx + 1]
+                if not val.startswith("no:"):
+                    raise GatewayPermissionError(
+                        f"pytest plugin loading not allowed: {a} {val}",
+                        hint="Only disabling plugins via '-p no:<plugin>' is permitted.",
+                    )
+                idx += 2
+                continue
+            val = a[2:] if low.startswith("-p") and not low.startswith("--") else a.split("=", 1)[1]
+            if not val.startswith("no:"):
+                raise GatewayPermissionError(
+                    f"pytest plugin loading not allowed: {a}",
+                    hint="Only disabling plugins via '-p no:<plugin>' is permitted.",
+                )
+            idx += 1
+            continue
+
+        matched_jailed = False
+        for fl in (*jailed_read_flags, *jailed_write_flags):
+            for_w = fl in jailed_write_flags
+            if low == fl:
+                if idx + 1 >= len(args):
+                    raise ValueError(f"pytest flag {a} requires a path")
+                _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                idx += 2
+                matched_jailed = True
+                break
+            if low.startswith(fl + "="):
+                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                idx += 1
+                matched_jailed = True
+                break
+            if fl == "-c" and a.startswith("-c") and not a.startswith("--") and len(a) > 2:
+                _resolve_relative_to_cwd(ctx, a[2:], cwd_resolved, for_write=False, must_exist=True)
+                idx += 1
+                matched_jailed = True
+                break
+        if matched_jailed:
+            continue
+
+        if low == "--cov-report" or low.startswith("--cov-report="):
+            if low == "--cov-report":
+                if idx + 1 >= len(args):
+                    raise ValueError("pytest flag --cov-report requires a value")
+                cov_val = args[idx + 1]
+                step_cov = 2
+            else:
+                cov_val = a.split("=", 1)[1]
+                step_cov = 1
+            if ":" in cov_val:
+                cov_target = cov_val.split(":", 1)[1].strip()
+                if cov_target:
+                    _resolve_relative_to_cwd(ctx, cov_target, cwd_resolved, for_write=True, must_exist=False)
+            idx += step_cov
+            continue
+
+        if a in value_skip:
+            idx += 2
+            continue
+        if a.startswith("-"):
+            idx += 1
+            continue
+
+        file_part = a.split("::", 1)[0]
+        if file_part:
+            _resolve_relative_to_cwd(ctx, file_part, cwd_resolved, for_write=False, must_exist=False)
+        idx += 1
+
+    return [py_exe, "-m", "pytest", *args]
+
+
+def _build_python_check_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
+    if not args or args[0] not in ("py_compile", "unittest", "ruff", "mypy"):
+        raise GatewayPermissionError(
+            "python_check requires args[0] in {'py_compile', 'unittest', 'ruff', 'mypy'}",
+            hint="Use args: ['py_compile', '<file.py>'], ['unittest', 'discover', '-s', 'tests'], ['ruff', 'check', '.'], or ['mypy', '.'].",
+        )
+    sub = args[0]
+    ws = ctx.get_workspace_root()
+    if sub == "py_compile":
+        if len(args) < 2:
+            raise ValueError("py_compile requires at least one file path")
+        for a in args[1:]:
+            if a in ("-q", "--quiet"):
+                continue
+            if a == "-" or a.startswith("-"):
+                raise GatewayPermissionError(
+                    f"py_compile flag not allowed: {a}",
+                    hint="Only -q/--quiet and workspace file paths are allowed for py_compile.",
+                )
+            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=True)
+        return [py_exe, "-I", "-m", "py_compile", *args[1:]]
+
+    if sub == "ruff":
+        jailed_read = ("--config",)
+        jailed_write = ("--output-file", "-o", "--cache-dir")
+        val_skip = {
+            "--select", "--ignore", "--extend-select", "--target-version",
+            "--line-length", "--output-format", "--exclude", "--stdin-filename",
+        }
+        ruff_sub = args[1] if (len(args) > 1 and not args[1].startswith("-")) else ""
+        ruff_flags_low = {tok.lower().split("=", 1)[0] for tok in args[1:] if tok.startswith("-")}
+        ruff_mutating = (
+            (ruff_sub == "format" and "--check" not in ruff_flags_low and "--diff" not in ruff_flags_low)
+            or bool(ruff_flags_low & {"--fix", "--fix-only", "--unsafe-fixes"})
+        )
+        idx = 1
+        while idx < len(args):
+            a = args[idx]
+            low = a.lower()
+            matched_j = False
+            for fl in (*jailed_read, *jailed_write):
+                for_w = fl in jailed_write
+                if low == fl:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"ruff flag {a} requires a path")
+                    _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                    idx += 2
+                    matched_j = True
+                    break
+                if low.startswith(fl + "="):
+                    _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                    idx += 1
+                    matched_j = True
+                    break
+            if matched_j:
+                continue
+            if low in val_skip:
+                idx += 2
+                continue
+            if a.startswith("-"):
+                idx += 1
+                continue
+            if idx == 1 and a in ("check", "format", "rule", "linter", "version"):
+                idx += 1
+                continue
+            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=ruff_mutating, must_exist=False)
+            idx += 1
+        ruff_bin = cfg.find_executable_safe(("ruff.exe", "ruff") if os.name == "nt" else ("ruff",), exclude_dirs=(ws,))
+        return [ruff_bin, *args[1:]] if ruff_bin else [py_exe, "-m", "ruff", *args[1:]]
+
+    if sub == "mypy":
+        jailed_read = ("--config-file", "--custom-typeshed-dir")
+        jailed_write = (
+            "--cache-dir", "--html-report", "--xml-report", "--junit-xml",
+            "--txt-report", "--cobertura-xml-report", "--linecount-report",
+            "--export-types", "--any-exprs-report", "--linecoverage-report",
+            "--lineprecision-report", "--old-html-report", "--xslt-html-report", "--xslt-txt-report",
+        )
+        val_skip = {
+            "--python-version", "--platform", "--exclude", "--package", "-p",
+            "--module", "-m", "--follow-imports",
+        }
+        idx = 1
+        while idx < len(args):
+            a = args[idx]
+            low = a.lower()
+            if low in ("--python-executable", "--shadow-file") or low.startswith(("--python-executable=", "--shadow-file=")):
+                raise GatewayPermissionError(
+                    f"mypy flag not allowed: {a}",
+                    hint="Flags --python-executable and --shadow-file are blocked.",
+                )
+            matched_j = False
+            for fl in (*jailed_read, *jailed_write):
+                for_w = fl in jailed_write
+                if low == fl:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"mypy flag {a} requires a path")
+                    _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                    idx += 2
+                    matched_j = True
+                    break
+                if low.startswith(fl + "="):
+                    _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                    idx += 1
+                    matched_j = True
+                    break
+            if matched_j:
+                continue
+            if low in val_skip:
+                idx += 2
+                continue
+            if a.startswith("-"):
+                idx += 1
+                continue
+            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=False)
+            idx += 1
+        mypy_bin = cfg.find_executable_safe(("mypy.exe", "mypy") if os.name == "nt" else ("mypy",), exclude_dirs=(ws,))
+        return [mypy_bin, *args[1:]] if mypy_bin else [py_exe, "-m", "mypy", *args[1:]]
+
+    # unittest: keep project sys.path while jailing -s/--start-directory and -t/--top-level-directory
+    dir_flags = ("-s", "--start-directory", "-t", "--top-level-directory")
+    val_flags = ("-p", "--pattern", "-k", "--durations")
+    idx = 1
+    while idx < len(args):
+        a = args[idx]
+        matched_dir = False
+        for fl in dir_flags:
+            if a == fl:
+                if idx + 1 >= len(args):
+                    raise ValueError(f"unittest flag {a} requires a directory")
+                _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=False, must_exist=True)
+                idx += 2
+                matched_dir = True
+                break
+            if a.startswith(fl + "="):
+                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=False, must_exist=True)
+                idx += 1
+                matched_dir = True
+                break
+            if len(fl) == 2 and a.startswith(fl) and not a.startswith("--") and len(a) > 2:
+                _resolve_relative_to_cwd(ctx, a[2:], cwd_resolved, for_write=False, must_exist=True)
+                idx += 1
+                matched_dir = True
+                break
+        if matched_dir:
+            continue
+        if a in val_flags:
+            idx += 2
+            continue
+        if a.startswith("-"):
+            idx += 1
+            continue
+        if a != "discover" and (
+            "/" in a or "\\" in a or ".." in a.replace("\\", "/").split("/") or ":" in a or a.endswith(".py")
+        ):
+            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=False)
+        idx += 1
+    return [py_exe, "-m", *args]
+
+
+def _read_package_json_scripts(cwd_resolved: Path) -> set[str]:
+    pkg_path = cwd_resolved / "package.json"
+    if not pkg_path.is_file() or _is_link_or_junction(pkg_path):
+        return set()
+    try:
+        if pkg_path.stat().st_size > 512 * 1024:
+            return set()
+        data = json.loads(pkg_path.read_text(encoding="utf-8-sig", errors="replace"))
+        scripts = data.get("scripts") if isinstance(data, dict) else None
+        if not isinstance(scripts, dict):
+            return set()
+        return {str(k).strip() for k in scripts.keys() if isinstance(k, str) and _SAFE_PKG_SCRIPT_RE.fullmatch(k.strip())}
+    except Exception:
+        return set()
+
+
+def _build_npm_bun_argv(ctx: GatewayContext, tool: str, args: list[str], cwd_resolved: Path) -> list[str]:
+    ws = ctx.get_workspace_root()
+    script = args[0] if args else "test"
+    extra = args[1:] if args else []
+    pkg_scripts = _read_package_json_scripts(cwd_resolved)
+    allowed_scripts = NPM_BUN_ALLOWED_SCRIPTS | pkg_scripts
+    if not _SAFE_PKG_SCRIPT_RE.fullmatch(script) or script not in allowed_scripts:
+        raise GatewayPermissionError(
+            f"script not allowed: {script}",
+            hint=f"Allowed scripts in this folder: {', '.join(sorted(allowed_scripts))}.",
+        )
+
+    if tool == "npm_test":
+        safe_pre_flags = {"--silent", "-s", "--if-present", "--no-color"}
+        after_dd = False
+        for a in extra:
+            if after_dd:
+                continue
+            if a == "--":
+                after_dd = True
+                continue
+            if a not in safe_pre_flags:
+                raise GatewayPermissionError(
+                    f"npm flag not allowed before '--': {a}",
+                    hint="Pass script-specific arguments after '--' (e.g. ['test', '--', '--watch=false']); npm config flags like --prefix/--script-shell/--userconfig are blocked.",
+                )
+
+        npm_bin = _find_safe_exec(ctx, ("npm.exe", "npm.cmd", "npm") if os.name == "nt" else ("npm",), "npm")
+        sub_argv = ["run", script, *extra] if script != "test" else ["test", *extra]
+
+        if os.name == "nt" and npm_bin.lower().endswith((".cmd", ".bat")):
+            npm_dir = Path(npm_bin).resolve().parent
+            npm_cli_js = npm_dir / "node_modules" / "npm" / "bin" / "npm-cli.js"
+            node_sib = npm_dir / "node.exe"
+            node_exe = str(node_sib) if node_sib.is_file() else cfg.find_executable_safe(("node.exe", "node"), exclude_dirs=(ws,))
+            if npm_cli_js.is_file() and node_exe:
+                return [node_exe, str(npm_cli_js), *sub_argv]
+            bad_cmd_chars = set('&|<>^%!"\'\r\n')
+            for a in sub_argv:
+                if any(ch in bad_cmd_chars for ch in a):
+                    raise GatewayPermissionError(
+                        f"Unsafe batch metacharacter in npm.cmd argument: {a}",
+                        hint="Install Node alongside npm-cli.js or remove shell metacharacters (&|<>^%!\"') from arguments.",
+                    )
+        return [npm_bin, *sub_argv]
+
+    # bun_test
+    bun_forbidden = (
+        "--cwd",
+        "--preload",
+        "-r",
+        "--config",
+        "-c",
+        "--env-file",
+        "--inspect",
+        "--inspect-brk",
+        "--inspect-wait",
+        "--watch",
+        "--hot",
+        "-e",
+        "--eval",
+        "--print",
+    )
+    bun_jailed_write = ("--junit-outfile", "--coverage-dir")
+    bun_val_skip = {"-t", "--test-name-pattern", "--timeout", "--rerun-each", "--concurrency", "--bail", "--reporter"}
+
+    idx = 0
+    after_dd = False
+    while idx < len(extra):
+        a = extra[idx]
+        if after_dd:
+            idx += 1
+            continue
+        if a == "--":
+            after_dd = True
+            idx += 1
+            continue
+        low = a.lower()
+        for fl in bun_forbidden:
+            if low == fl or low.startswith(fl + "=") or (len(fl) == 2 and low.startswith(fl) and not low.startswith("--")):
+                raise GatewayPermissionError(
+                    f"bun flag not allowed: {a}",
+                    hint="Flags like --cwd, --preload, --config, --env-file, --inspect, --watch, and --hot are blocked.",
+                )
+        matched_w = False
+        for fl in bun_jailed_write:
+            if low == fl:
+                if idx + 1 >= len(extra):
+                    raise ValueError(f"bun flag {a} requires a path")
+                _resolve_relative_to_cwd(ctx, extra[idx + 1], cwd_resolved, for_write=True, must_exist=False)
+                idx += 2
+                matched_w = True
+                break
+            if low.startswith(fl + "="):
+                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=True, must_exist=False)
+                idx += 1
+                matched_w = True
+                break
+        if matched_w:
+            continue
+        if a in bun_val_skip:
+            idx += 2
+            continue
+        if not a.startswith("-") and (
+            "/" in a or "\\" in a or ".." in a.replace("\\", "/").split("/") or ":" in a or a.startswith(("/", "\\"))
+        ):
+            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=False)
+        idx += 1
+
+    bun_bin = cfg.find_executable_safe(("bun.exe", "bun") if os.name == "nt" else ("bun",), exclude_dirs=(ws,))
+    if not bun_bin:
+        fallback_bun = Path.home() / ".bun" / "bin" / ("bun.exe" if os.name == "nt" else "bun")
+        if fallback_bun.is_file():
+            bun_bin = str(fallback_bun.resolve())
+        else:
+            raise RuntimeError("Executable for 'bun' not found on safe PATH")
+    return [bun_bin, "run", script, *extra] if script != "test" else [bun_bin, "test", *extra]
+
+
+def _build_go_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> list[str]:
+    if not args or args[0] not in ("test", "vet", "build"):
+        raise GatewayPermissionError(
+            "go_test requires args[0] in {'test', 'vet', 'build'}",
+            hint="Use args[0] in {'test', 'vet', 'build'} (e.g. ['test', './...']).",
+        )
+    forbidden = {
+        "-exec",
+        "-toolexec",
+        "-vettool",
+        "-ldflags",
+        "-gccgoflags",
+        "-compiler",
+        "-C",
+        "-modfile",
+        "-overlay",
+        "-pkgdir",
+        "-outputdir",
+        "-cpuprofile",
+        "-memprofile",
+        "-blockprofile",
+        "-mutexprofile",
+        "-trace",
+    }
+    jailed_write = {"-o", "-coverprofile"}
+    val_skip = {
+        "-run",
+        "-skip",
+        "-bench",
+        "-benchtime",
+        "-count",
+        "-timeout",
+        "-parallel",
+        "-p",
+        "-tags",
+        "-covermode",
+        "-coverpkg",
+        "-fuzz",
+        "-fuzztime",
+        "-mod",
+        "-vet",
+        "-shuffle",
+        "-list",
+    }
+
+    idx = 1
+    after_dd = False
+    while idx < len(args):
+        a = args[idx]
+        if after_dd:
+            idx += 1
+            continue
+        if a == "--":
+            after_dd = True
+            idx += 1
+            continue
+        if a.startswith("-"):
+            norm = "-" + a.lstrip("-")
+            name = norm.split("=", 1)[0]
+            has_eq = "=" in norm
+            if name in forbidden or (name.endswith("profile") and name != "-coverprofile"):
+                raise GatewayPermissionError(
+                    f"go flag not allowed: {a}",
+                    hint="Toolchain/exec/escape flags (-exec, -toolexec, -vettool, -ldflags, -C, -modfile, -overlay) are blocked.",
+                )
+            if name in jailed_write:
+                if has_eq:
+                    _resolve_relative_to_cwd(ctx, norm.split("=", 1)[1], cwd_resolved, for_write=True, must_exist=False)
+                    idx += 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"go flag {a} requires a path")
+                    _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=True, must_exist=False)
+                    idx += 2
+                continue
+            if name in val_skip and not has_eq:
+                idx += 2
+                continue
+            idx += 1
+            continue
+
+        pkg = a
+        if pkg in (".", "./...", ".\\..."):
+            idx += 1
+            continue
+        base_pkg = pkg[:-4] if pkg.endswith(("/...", "\\...")) else pkg
+        if (
+            base_pkg.startswith((".", "/", "\\"))
+            or ".." in base_pkg.replace("\\", "/").split("/")
+            or ":" in base_pkg
+            or (cwd_resolved / base_pkg).exists()
+        ):
+            _resolve_relative_to_cwd(ctx, base_pkg or ".", cwd_resolved, for_write=False, must_exist=False)
+        idx += 1
+
+    go_bin = _find_safe_exec(ctx, ("go.exe", "go") if os.name == "nt" else ("go",), "go")
+    return [go_bin, *args]
+
+
+def _build_cargo_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> list[str]:
+    if not args or args[0] not in ("check", "test", "clippy", "build"):
+        raise GatewayPermissionError(
+            "cargo_check requires args[0] in {'check', 'test', 'clippy', 'build'}",
+            hint="Use args[0] in {'check', 'test', 'clippy', 'build'}.",
+        )
+    forbidden = ("--config", "-Z", "--artifact-dir", "--out-dir")
+    jailed = ("--manifest-path", "--target-dir")
+    idx = 1
+    after_dd = False
+    while idx < len(args):
+        a = args[idx]
+        if after_dd:
+            idx += 1
+            continue
+        if a == "--":
+            after_dd = True
+            idx += 1
+            continue
+        for fl in forbidden:
+            if a == fl or a.startswith(fl + "=") or (fl == "-Z" and a.startswith("-Z")):
+                raise GatewayPermissionError(
+                    f"cargo flag not allowed: {a}",
+                    hint="Flags --config, -Z, --artifact-dir, and --out-dir are blocked.",
+                )
+        matched_j = False
+        for fl in jailed:
+            for_w = fl == "--target-dir"
+            must_ex = fl == "--manifest-path"
+            if a == fl:
+                if idx + 1 >= len(args):
+                    raise ValueError(f"cargo flag {a} requires a path")
+                _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=must_ex)
+                idx += 2
+                matched_j = True
+                break
+            if a.startswith(fl + "="):
+                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=must_ex)
+                idx += 1
+                matched_j = True
+                break
+        if matched_j:
+            continue
+        idx += 1
+
+    cargo_bin = _find_safe_exec(ctx, ("cargo.exe", "cargo") if os.name == "nt" else ("cargo",), "cargo")
+    return [cargo_bin, *args]
+
+
+def _build_session_sync_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
+    if not args or args[0] not in ("list", "resume", "report", "start", "finish", "render"):
+        raise GatewayPermissionError(
+            "session_sync subcommand not allowed",
+            hint="Allowed session_sync subcommands: list, resume, report, start, finish, render.",
+        )
+    subcmd = args[0]
+    _ss_bool_flags: dict[str, set[str]] = {
+        "start": set(),
+        "resume": {"--latest", "--brief", "--json"},
+        "report": {"--stdin"},
+        "finish": {"--stdin"},
+        "list": {"--json"},
+        "render": set(),
+    }
+    _ss_val_flags: dict[str, set[str]] = {
+        "start": {"--project", "--branch", "--worktree", "--actor"},
+        "resume": {"--actor"},
+        "report": {"--file", "--next", "--blockers", "--findings", "--project", "--branch", "--worktree", "--actor"},
+        "finish": {"--file", "--actor"},
+        "list": {"--status"},
+        "render": set(),
+    }
+    allowed_bool = _ss_bool_flags[subcmd]
+    allowed_val = _ss_val_flags[subcmd]
+
+    idx = 1
+    after_dashdash = False
+    while idx < len(args):
+        a = args[idx]
+        if after_dashdash:
+            idx += 1
+            continue
+        if a == "--":
+            after_dashdash = True
+            idx += 1
+            continue
+        if a.startswith("-"):
+            if "=" in a:
+                fl, val = a.split("=", 1)
+                if fl not in allowed_val:
+                    raise GatewayPermissionError(
+                        f"session_sync flag not allowed for '{subcmd}': {fl}",
+                        hint="Use exact full flag names (abbreviated flags like --fi/--proj are blocked).",
+                    )
+                step = 1
+            elif a in allowed_bool:
+                idx += 1
+                continue
+            elif a in allowed_val:
+                fl = a
+                if idx + 1 >= len(args):
+                    raise ValueError(f"session_sync flag {fl} requires a value")
+                val = args[idx + 1]
+                step = 2
+            else:
+                raise GatewayPermissionError(
+                    f"session_sync flag not allowed for '{subcmd}': {a}",
+                    hint="Use exact full flag names (abbreviated flags like --fi/--proj are blocked).",
+                )
+            if fl == "--file":
+                p_res, _ = _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=True)
+                if not p_res.is_file():
+                    raise ValueError(f"session_sync --file is not a regular file: {val}")
+                if p_res.stat().st_size > ctx.max_session_file_bytes:
+                    raise GatewayPermissionError(
+                        f"session_sync --file exceeds 32 KiB limit: {val}",
+                        hint="Pass summaries directly in args (up to 8192 chars) or use a file <= 32 KiB inside WORKSPACE_ROOT.",
+                    )
+            elif fl in ("--project", "--worktree") and val.strip():
+                _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=False)
+            idx += step
+        else:
+            idx += 1
+    return [py_exe, str(ctx.script_dir / "session_sync.py"), *args]
+
+
+def _build_wt_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    py_exe: str,
+) -> tuple[list[str], Path, Path]:
+    if not args or args[0] not in ("list", "create", "diff", "merge", "clean"):
+        raise GatewayPermissionError(
+            "wt subcommand not allowed",
+            hint="Allowed wt subcommands: list, create, diff, merge, clean.",
+        )
+    sub = args[0]
+    pos: list[str] = []
+    pos_indices: list[int] = []
+    i = 1
+    after_dd = False
+    while i < len(args):
+        tok = args[i]
+        if after_dd:
+            pos.append(tok)
+            pos_indices.append(i)
+            i += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if tok == "--session":
+            if i + 1 >= len(args):
+                raise ValueError("wt --session requires a session_id")
+            i += 2
+            continue
+        if tok.startswith("--session="):
+            i += 1
+            continue
+        if tok in ("--abort-on-conflict", "--force"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            raise GatewayPermissionError(
+                f"wt flag not allowed: {tok}",
+                hint="Allowed wt flags: --session, --abort-on-conflict (merge), --force (clean).",
+            )
+        pos.append(tok)
+        pos_indices.append(i)
+        i += 1
+
+    if not pos:
+        if sub == "list":
+            pos = ["."]
+            pos_indices = []
+        else:
+            raise ValueError(
+                "wt requires a repository path inside WORKSPACE_ROOT (e.g. args=['list', '.'] or args=['create', '.', 'task-name'])"
+            )
+    repo_res, _, repo_root, repo_prefix = _resolve_relative_to_cwd_with_root(
+        ctx, pos[0], cwd_resolved, for_write=False, must_exist=True, reject_links=True
+    )
+    if not repo_res.is_dir():
+        raise ValueError(f"wt repo path is not a directory: {pos[0]}")
+    if repo_prefix and _get_mount_mode(ctx, repo_prefix) == "ro" and not _is_tool_call_readonly("wt", args):
+        raise GatewayPermissionError(
+            f"Mount {repo_prefix} is read-only (:ro); mutating wt '{sub}' is blocked",
+            hint=f"Switch {repo_prefix} to Read-Write (:rw) in /ui -> Workspace to run 'wt {sub}' there.",
+        )
+    if sub == "create" and len(pos) >= 3 and pos[2].startswith("-"):
+        raise GatewayPermissionError(
+            f"wt create base branch cannot start with '-': {pos[2]}",
+            hint="Pass a valid branch or commit ref without a leading '-'.",
+        )
+    rewritten = list(args)
+    if pos_indices:
+        rewritten[pos_indices[0]] = str(repo_res)
+    else:
+        rewritten.append(str(repo_res))
+    return [py_exe, str(ctx.script_dir / "wt.py"), *rewritten], cwd_resolved, repo_root
+
+
+def _build_shell_argv(ctx: GatewayContext, command: str, *, interactive_stdin: bool = False) -> list[str]:
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command must be a non-empty string")
+    if "\x00" in command or len(command) > ctx.max_shell_command_chars:
+        raise ValueError(f"invalid shell command (max {ctx.max_shell_command_chars} chars, no NUL bytes)")
+    if os.name == "nt":
+        ws = ctx.get_workspace_root()
+        ps_bin = (
+            cfg.find_executable_safe(("pwsh.exe",), exclude_dirs=(ws,))
+            or _find_safe_exec(ctx, ("pwsh.exe", "powershell.exe"), "powershell")
+        )
+        in_enc = (
+            "try { [Console]::InputEncoding = $OutputEncoding } catch { $Error.Clear() }; "
+            if interactive_stdin
+            else ""
+        )
+        script = (
+            "$ProgressPreference = 'SilentlyContinue'; "
+            "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            f"{in_enc}"
+            "try { [Console]::OutputEncoding = $OutputEncoding } catch { $Error.Clear() }\n"
+            + command
+        )
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        if interactive_stdin:
+            return [
+                ps_bin,
+                "-NoLogo",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                encoded,
+            ]
+        return [
+            ps_bin,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded,
+        ]
+    sh_bin = _find_safe_exec(ctx, ("bash", "sh"), "shell")
+    return [sh_bin, "-c", command]
+
+
+def _venv_has_module(venv_dir: Path, required_module: str) -> bool:
+    """Zero-subprocess check whether a candidate .venv installs `required_module` (e.g. pytest/ruff/mypy)."""
+    mod = (required_module or "").strip().lower()
+    if not mod:
+        return True
+    bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    exe_names = (f"{mod}.exe", mod) if os.name == "nt" else (mod,)
+    for en in exe_names:
+        try:
+            if (bin_dir / en).is_file():
+                return True
+        except OSError:
+            pass
+    site_dirs: list[Path] = []
+    if os.name == "nt":
+        sp = venv_dir / "Lib" / "site-packages"
+        if sp.is_dir():
+            site_dirs.append(sp)
+    else:
+        lib_dir = venv_dir / "lib"
+        if lib_dir.is_dir():
+            try:
+                for sub in lib_dir.iterdir():
+                    if sub.is_dir() and sub.name.startswith("python"):
+                        sp = sub / "site-packages"
+                        if sp.is_dir():
+                            site_dirs.append(sp)
+            except OSError:
+                pass
+    for sp in site_dirs:
+        try:
+            if (sp / mod).is_dir() or (sp / f"{mod}.py").is_file():
+                return True
+            if any(sp.glob(f"{mod}-*.dist-info")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_project_python(cwd_resolved: Path, base_root: Path, *, required_module: str = "") -> str:
+    """Walk upward from cwd_resolved to base_root looking for a local .venv/venv Python interpreter."""
+    try:
+        root_res = base_root.resolve(strict=False)
+        cur = cwd_resolved.resolve(strict=False)
+    except OSError:
+        return sys.executable
+    rel_candidates = (
+        (Path("Scripts") / "python.exe",)
+        if os.name == "nt"
+        else (Path("bin") / "python3", Path("bin") / "python")
+    )
+    visited = 0
+    while visited < 16:
+        visited += 1
+        if not cfg._paths_same_or_inside(cur, root_res):
+            break
+        for venv_name in (".venv", "venv"):
+            venv_dir = cur / venv_name
+            try:
+                if not venv_dir.is_dir() or _is_link_or_junction(venv_dir):
+                    continue
+            except OSError:
+                continue
+            for rel_py in rel_candidates:
+                cand = venv_dir / rel_py
+                try:
+                    if cand.is_file() and cand.stat().st_size > 0 and (os.name == "nt" or os.access(cand, os.X_OK)):
+                        if required_module and not _venv_has_module(venv_dir, required_module):
+                            continue
+                        return str(cand)
+                except OSError:
+                    continue
+        if cur == root_res or cur.parent == cur:
+            break
+        cur = cur.parent
+    return sys.executable
+
+
+def _build_allowlisted_argv(
+    ctx: GatewayContext,
+    tool: str,
+    args: list[str],
+    cwd_resolved: Path,
+    *,
+    base_root: Path | None = None,
+    root_prefix: str = "",
+) -> tuple[list[str], Path, Path]:
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise ValueError("args must be a list of strings")
+    if len(args) > 40:
+        raise ValueError("too many arguments (max 40)")
+    max_arg_len = ctx.max_shell_command_chars if tool in ("session_sync", "shell") else 1000
+    for a in args:
+        if "\x00" in a or len(a) > max_arg_len:
+            raise ValueError(f"invalid argument content or length (max {max_arg_len} chars for {tool})")
+
+    eff_root = base_root if base_root is not None else ctx.get_workspace_root()
+    py_exe = sys.executable
+
+    if tool == "shell":
+        if not ctx.runtime.is_allow_shell() or ctx.runtime.is_read_only():
+            raise GatewayPermissionError(
+                "Shell execution is disabled (requires Power mode / SIGNET_ALLOW_SHELL=1)",
+                hint="Switch to Power mode in /ui or set SIGNET_SECURITY_PROFILE=power in signet.env.",
+            )
+        if root_prefix and _get_mount_mode(ctx, root_prefix) == "ro":
+            raise GatewayPermissionError(
+                f"Mount {root_prefix} is read-only (:ro); shell execution is blocked there",
+                hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace to run shell commands inside it.",
+            )
+        if len(args) != 1 or not args[0].strip():
+            raise ValueError("tool='shell' requires args=['<command>'] (a single non-empty command string)")
+        return _build_shell_argv(ctx, args[0]), cwd_resolved, eff_root
+    if tool == "git":
+        return _build_git_argv(ctx, args, cwd_resolved, base_root=eff_root, root_prefix=root_prefix)
+    if tool == "rg":
+        return _build_rg_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
+    if tool == "pytest":
+        proj_py = _resolve_project_python(cwd_resolved, eff_root, required_module="pytest")
+        argv_pt = _build_pytest_argv(ctx, args, cwd_resolved, proj_py)
+        if proj_py == sys.executable:
+            import importlib.util
+            if importlib.util.find_spec("pytest") is None:
+                pt_bin = cfg.find_executable_safe(("pytest.exe", "pytest") if os.name == "nt" else ("pytest",), exclude_dirs=(eff_root,))
+                if pt_bin:
+                    argv_pt = [pt_bin, *argv_pt[3:]]
+        return argv_pt, cwd_resolved, eff_root
+    if tool == "python_check":
+        req_mod = args[0] if (args and args[0] in ("ruff", "mypy")) else ""
+        proj_py = _resolve_project_python(cwd_resolved, eff_root, required_module=req_mod)
+        return _build_python_check_argv(ctx, args, cwd_resolved, proj_py), cwd_resolved, eff_root
+    if tool in ("npm_test", "bun_test"):
+        return _build_npm_bun_argv(ctx, tool, args, cwd_resolved), cwd_resolved, eff_root
+    if tool == "go_test":
+        return _build_go_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
+    if tool == "cargo_check":
+        return _build_cargo_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
+    if tool == "session_sync":
+        return _build_session_sync_argv(ctx, args, cwd_resolved, py_exe), cwd_resolved, eff_root
+    if tool == "wt":
+        return _build_wt_argv(ctx, args, cwd_resolved, py_exe)
+
+    allowed_list = "git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt"
+    if ctx.runtime.is_allow_shell() and not ctx.runtime.is_read_only():
+        allowed_list += ", shell"
+    raise GatewayPermissionError(
+        f"Unsupported tool '{tool}'. Allowed: {allowed_list}",
+        hint="Check GET /v1/spec for the list of allowlisted tools and parameters.",
+    )
+
+
+def _kill_proc_tree(pid: int) -> None:
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _append_bounded_bytes(buf: bytearray, chunk: bytes, max_bytes: int) -> bool:
+    buf.extend(chunk)
+    if len(buf) > max_bytes:
+        keep_head = max_bytes // 3
+        keep_tail = max_bytes - keep_head
+        trimmed = bytes(buf[:keep_head]) + b"\n... [output buffer truncated] ...\n" + bytes(buf[-keep_tail:])
+        buf[:] = trimmed
+        return True
+    return False
+
+
+def _run_sync_proc(
+    argv: list[str],
+    cwd_resolved: Path,
+    env: dict[str, str],
+    timeout_sec: int,
+    *,
+    max_buf_bytes: int = MAX_SYNC_PROC_BUF_BYTES,
+) -> tuple[int, bytes, bytes]:
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd_resolved),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "bufsize": 0,
+        "env": env,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(argv, **kwargs)
+    buf_lock = threading.Lock()
+    out_buf = bytearray()
+    err_buf = bytearray()
+
+    def _drain(stream: Any, target: bytearray) -> None:
+        if stream is None:
+            return
+        read_fn = getattr(stream, "read1", None) or stream.read
+        try:
+            while True:
+                chunk = read_fn(4096)
+                if not chunk:
+                    break
+                with buf_lock:
+                    _append_bounded_bytes(target, chunk, max_buf_bytes)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    try:
+        proc.wait(timeout=timeout_sec)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        with buf_lock:
+            return int(proc.returncode or 0), bytes(out_buf), bytes(err_buf)
+    except subprocess.TimeoutExpired:
+        _kill_proc_tree(proc.pid)
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        t_out.join(timeout=1.5)
+        t_err.join(timeout=1.5)
+        with buf_lock:
+            partial_out = bytes(out_buf)
+            partial_err = bytes(err_buf)
+        raise subprocess.TimeoutExpired(argv, timeout_sec, output=partial_out, stderr=partial_err)
+
+
+def _decode_bytes(b: bytes) -> str:
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        return b.decode("gb18030", errors="replace")
+
+
+def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    head = limit // 3
+    tail = limit - head
+    return text[:head] + f"\n... [truncated {len(text) - limit} chars] ...\n" + text[-tail:], True
+
+
+def _format_proc_output(ctx: GatewayContext, raw_bytes: bytes, limit: int | None = None) -> tuple[str, bool]:
+    eff_limit = ctx.max_output_chars if limit is None else limit
+    cleaned = code_tools.clean_terminal_output(_decode_bytes(raw_bytes))
+    return _truncate(ctx.redact(cleaned), limit=eff_limit)
+
+
+def _timeout_partial_json(
+    ctx: GatewayContext,
+    message: str,
+    hint: str,
+    exc: subprocess.TimeoutExpired,
+) -> JSONResponse:
+    p_out = exc.output if isinstance(exc.output, bytes) else b""
+    p_err = exc.stderr if isinstance(exc.stderr, bytes) else b""
+    out_tail = ctx.redact(code_tools.clean_terminal_output(_decode_bytes(p_out)))[-4000:] if p_out else ""
+    err_tail = ctx.redact(code_tools.clean_terminal_output(_decode_bytes(p_err)))[-4000:] if p_err else ""
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": ctx.redact(message),
+            "hint": hint,
+            "timed_out": True,
+            "stdout": out_tail,
+            "stderr": err_tail,
+        },
+        status_code=504,
+    )

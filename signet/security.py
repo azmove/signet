@@ -1,0 +1,1289 @@
+#!/usr/bin/env python3
+"""
+Security guardrails, authentication, audit logging, redaction, and PathJail for Signet.
+
+All stateful checks operate strictly against an explicit `GatewayContext` instance so
+multiple in-process gateway apps maintain independent auth rate-limiters, write-pause
+gates, audit logs, token redaction, and workspace/mount roots.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+from dataclasses import dataclass
+import fnmatch
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from . import config as cfg
+from . import ts_identity
+from .oauth_server import RESERVED_ALIASES
+from .context import (
+    AUTH_GLOBAL_RECOVERY_MAX_PER_SEC,
+    AUTH_MAX_FAILS,
+    AUTH_MAX_TRACKED_IPS,
+    AUTH_RECOVERY_COOLDOWN_S,
+    AUTH_WINDOW_S,
+    MAX_REQUEST_BODY_BYTES,
+    GatewayContext,
+)
+
+
+class GatewayPermissionError(PermissionError):
+    """PermissionError carrying an actionable 1-line recovery hint."""
+
+    def __init__(self, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.hint = hint
+
+
+class BodyTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds MAX_REQUEST_BODY_BYTES."""
+
+
+@dataclass(frozen=True)
+class CallerIdentity:
+    auth_kind: str  # "oauth" | "bearer" | "local_ui"
+    principal_id: str
+    author: str
+    client_id: str = ""
+    family_id: str = ""
+    trust: str = "agent"  # "human" | "agent"
+
+
+LOCAL_HUMAN_IDENTITY = CallerIdentity(
+    auth_kind="local_ui",
+    principal_id="local:human",
+    author="human",
+    trust="human",
+)
+
+_SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+
+
+DENIED_DIR_NAMES = {
+    ".git",
+    ".signet",
+    ".lsm-gateway",
+    ".local-shell-mcp",
+    "lsm-gateway",
+    ".cloudflared",
+    ".ssh",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".gnupg",
+}
+DENIED_REL_SUBPATHS = (".git/config", ".git-credentials", "mcp_config.json")
+DENIED_NAME_GLOBS = (
+    ".git",
+    ".env",
+    ".env.*",
+    "*.env",
+    ".envrc",
+    "*.pem",
+    "*.key",
+    "*.ppk",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    "*.cred",
+    "*.secret",
+    "*.secrets",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "_netrc",
+    "hosts.yml",
+    "config.local.json",
+)
+SECRET_CONFIG_EXTS = frozenset(
+    {
+        ".json",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".xml",
+        ".properties",
+        ".env",
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".ppk",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".cred",
+        ".secret",
+        ".secrets",
+    }
+)
+SAFE_SOURCE_CODE_EXTS = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".mts",
+        ".cts",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".scala",
+        ".groovy",
+        ".gradle",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".dart",
+        ".zig",
+        ".lua",
+        ".nim",
+        ".ex",
+        ".exs",
+        ".erl",
+        ".clj",
+        ".cljs",
+        ".r",
+        ".jl",
+        ".m",
+        ".mm",
+        ".md",
+        ".mdx",
+        ".markdown",
+        ".rst",
+        ".adoc",
+        ".html",
+        ".htm",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".styl",
+        ".vue",
+        ".svelte",
+        ".astro",
+        ".pug",
+        ".ejs",
+        ".hbs",
+        ".twig",
+        ".jinja",
+        ".jinja2",
+        ".njk",
+        ".sql",
+        ".prisma",
+        ".graphql",
+        ".proto",
+        ".tf",
+        ".hcl",
+        ".sol",
+        ".move",
+        ".gd",
+        ".wgsl",
+        ".glsl",
+        ".hlsl",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+    }
+)
+SAFE_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+SECRET_CONFIG_GLOBS = tuple(
+    f"*{kw}*{ext}"
+    for kw in ("secret", "credential")
+    for ext in (".json", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".xml")
+) + ("secrets", "credentials", ".secrets", ".credentials")
+SAFE_ENGINEERING_TXT_NAMES = frozenset(
+    {
+        "cmakelists.txt",
+        "robots.txt",
+        "llms.txt",
+        "license.txt",
+        "notice.txt",
+        "authors.txt",
+        "contributors.txt",
+        "version.txt",
+    }
+)
+SAFE_ENGINEERING_TXT_PREFIXES = ("requirements", "constraints")
+ALWAYS_WRITE_PROTECTED_ROOT_FILES = {"active_sessions.md"}
+STANDARD_WRITE_PROTECTED_ROOT_FILES = {"agents.md", "claude.md"}
+WRITE_PROTECTED_ROOT_FILES = ALWAYS_WRITE_PROTECTED_ROOT_FILES | STANDARD_WRITE_PROTECTED_ROOT_FILES
+SUBDIR_GOVERNANCE_NAMES = {"agents.md", "claude.md", ".cursorrules", "copilot-instructions.md"}
+SUBDIR_GOVERNANCE_SUBPATHS = (".vscode/tasks.json", ".claude/settings.json")
+
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_IO_REPARSE_TAG_SYMLINK = 0xA000000C
+_OS_TOP_SYSTEM_DIRS_WIN = cfg._OS_TOP_SYSTEM_DIRS_WIN
+_OS_TOP_SYSTEM_DIRS_POSIX = cfg._OS_TOP_SYSTEM_DIRS_POSIX
+
+
+def redact(ctx: GatewayContext, text: str) -> str:
+    return ctx.redact(text)
+
+
+def _redact_obj(ctx: GatewayContext, obj: Any) -> Any:
+    if isinstance(obj, str):
+        return ctx.redact(obj)
+    if isinstance(obj, list):
+        return [_redact_obj(ctx, x) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _redact_obj(ctx, v) for k, v in obj.items()}
+    return obj
+
+
+def _error_json(
+    ctx: GatewayContext,
+    status: int,
+    error: str,
+    hint: str = "",
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    payload: dict[str, Any] = {"ok": False, "error": ctx.redact(error)}
+    if hint:
+        payload["hint"] = hint
+    return JSONResponse(payload, status_code=status, headers=headers)
+
+
+def _setup_required_response(ctx: GatewayContext) -> JSONResponse:
+    return _error_json(
+        ctx,
+        503,
+        "Gateway setup required before API/MCP requests can be served",
+        hint=f"Open http://127.0.0.1:{ctx.bind_port}/ui to choose your workspace folder and finish first-run setup.",
+    )
+
+
+class _SetupGateMiddleware:
+    """Pure-ASGI middleware returning 503 for /mcp, /oauth/authorize, /v1/*, /jobs* while setup_required is active."""
+
+    def __init__(self, app: Any, *, ctx: GatewayContext) -> None:
+        self.app = app
+        self.ctx = ctx
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and self.ctx.runtime.is_setup_required():
+            path = str(scope.get("path") or "")
+            if (
+                path == "/mcp"
+                or path == "/oauth/authorize"
+                or path.startswith("/v1/")
+                or path == "/jobs"
+                or path.startswith("/jobs/")
+            ):
+                resp = _setup_required_response(self.ctx)
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def _sanitize_args_for_audit(ctx: GatewayContext, args: list[str]) -> list[str]:
+    out: list[str] = []
+    for a in args[:10]:
+        s = ctx.redact(str(a))
+        out.append(s[:120] + ("..." if len(s) > 120 else ""))
+    if len(args) > 10:
+        out.append(f"...(+{len(args) - 10} more)")
+    return out
+
+
+def audit_event(
+    ctx: GatewayContext,
+    client_ip: str,
+    method: str,
+    path: str,
+    status: int,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    rec = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ip": str(client_ip)[:64],
+        "method": method,
+        "path": path,
+        "status": status,
+        "detail": _redact_obj(ctx, detail or {}),
+    }
+    ctx.audit_logger.info(json.dumps(rec, ensure_ascii=False))
+
+
+def _read_tail_utf8_lines(path: Path, limit: int, *, chunk_bytes: int = 65536, max_scan_bytes: int = 1048576) -> list[str]:
+    """Read last `limit` non-empty lines via EOF reverse chunking without loading multi-MB audit logs."""
+    if limit <= 0 or not path.is_file():
+        return []
+    chunks: list[bytes] = []
+    scanned = 0
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        while pos > 0 and scanned < max_scan_bytes:
+            step = min(chunk_bytes, pos, max_scan_bytes - scanned)
+            pos -= step
+            fh.seek(pos, os.SEEK_SET)
+            data = fh.read(step)
+            if not data:
+                break
+            chunks.append(data)
+            scanned += len(data)
+            raw_lines = b"".join(reversed(chunks)).splitlines()
+            if pos > 0 and raw_lines:
+                raw_lines = raw_lines[1:]
+            non_empty = sum(1 for raw_ln in raw_lines if raw_ln.strip())
+            if non_empty >= limit:
+                break
+    if not chunks:
+        return []
+    all_lines = b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines()
+    if pos > 0 and all_lines:
+        all_lines = all_lines[1:]
+    return [ln for ln in all_lines if ln.strip()][-limit:]
+
+
+def _read_recent_audit_events(ctx: GatewayContext, limit: int = 40) -> list[dict[str, Any]]:
+    if not ctx.audit_log.is_file():
+        return []
+    try:
+        lines = _read_tail_utf8_lines(ctx.audit_log, max(1, int(limit)))
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for ln in reversed(lines):
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def _is_writes_paused(ctx: GatewayContext) -> bool:
+    return ctx.is_writes_paused()
+
+
+def _set_writes_paused(ctx: GatewayContext, paused: bool) -> bool:
+    return ctx.set_writes_paused(paused)
+
+
+def _check_write_allowed(ctx: GatewayContext, ip: str, method: str, endpoint: str) -> JSONResponse | None:
+    if ctx.runtime.is_read_only():
+        audit_event(ctx, ip, method, endpoint, 403, {"reason": "read_only_mode"})
+        return _error_json(
+            ctx,
+            403,
+            "Gateway is in read-only mode (security_profile=readonly)",
+            hint="Switch to Standard or Power mode in /ui (or set SIGNET_READ_ONLY=0 in signet.env) to allow writes.",
+        )
+    if ctx.is_writes_paused():
+        audit_event(ctx, ip, method, endpoint, 423, {"reason": "writes_paused_ui"})
+        return _error_json(
+            ctx,
+            423,
+            "Writes are currently paused from the local console (/ui)",
+            hint=f"Open http://127.0.0.1:{ctx.bind_port}/ui and resume writes to re-enable mutations.",
+        )
+    return None
+
+
+def _normalize_ip(raw: str) -> str | None:
+    s = (raw or "").strip()
+    if not s or len(s) > 45:
+        return None
+    try:
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        return None
+
+
+def _client_ip(ctx: GatewayContext, request: Request) -> str:
+    peer_raw = request.client.host if request.client else "unknown"
+    peer = _normalize_ip(peer_raw) or peer_raw[:45]
+    if ctx.trusted_proxy_hops > 0 and peer in ("127.0.0.1", "::1"):
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if len(parts) >= ctx.trusted_proxy_hops:
+                cand = _normalize_ip(parts[-ctx.trusted_proxy_hops])
+                if cand:
+                    return cand
+    return peer
+
+
+def _prune_auth_locked(ctx: GatewayContext, now: float, ip: str) -> collections.deque[float] | None:
+    dq = ctx.auth_fails.get(ip)
+    if dq is not None:
+        while dq and now - dq[0] > AUTH_WINDOW_S:
+            dq.popleft()
+        if not dq:
+            ctx.auth_fails.pop(ip, None)
+            ctx.auth_recovery_last.pop(ip, None)
+            dq = None
+        else:
+            ctx.auth_fails.move_to_end(ip)
+
+    while ctx.global_recovery_checks and now - ctx.global_recovery_checks[0] > 1.0:
+        ctx.global_recovery_checks.popleft()
+
+    while len(ctx.auth_fails) > AUTH_MAX_TRACKED_IPS:
+        old_ip, _ = ctx.auth_fails.popitem(last=False)
+        ctx.auth_recovery_last.pop(old_ip, None)
+    while len(ctx.auth_recovery_last) > AUTH_MAX_TRACKED_IPS:
+        ctx.auth_recovery_last.popitem(last=False)
+    return dq
+
+
+def _is_valid_bearer(ctx: GatewayContext, tok: str) -> bool:
+    if not tok:
+        return False
+    cur_tok = ctx.runtime.get_api_token()
+    if getattr(ctx, "master_token_enabled", False) and cur_tok and hmac.compare_digest(tok, cur_tok):
+        return True
+    if not getattr(ctx, "oauth_enabled", False):
+        return False
+    return ctx.oauth_store.verify_access_token(tok)
+
+
+async def _is_valid_bearer_async(ctx: GatewayContext, tok: str) -> bool:
+    if not tok:
+        return False
+    cur_tok = ctx.runtime.get_api_token()
+    if getattr(ctx, "master_token_enabled", False) and cur_tok and hmac.compare_digest(tok, cur_tok):
+        return True
+    if not getattr(ctx, "oauth_enabled", False):
+        return False
+    return await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok)
+
+
+def _record_auth_failure(ctx: GatewayContext, ip: str) -> None:
+    now = time.monotonic()
+    with ctx.auth_lock:
+        dq = ctx.auth_fails.get(ip)
+        if dq is None:
+            dq = collections.deque()
+            ctx.auth_fails[ip] = dq
+        dq.append(now)
+        ctx.auth_fails.move_to_end(ip)
+        _prune_auth_locked(ctx, now, ip)
+
+
+def _is_ip_rate_limited(ctx: GatewayContext, ip: str) -> bool:
+    now = time.monotonic()
+    with ctx.auth_lock:
+        dq = _prune_auth_locked(ctx, now, ip)
+        return dq is not None and len(dq) >= AUTH_MAX_FAILS
+
+
+def _extract_bearer_token(auth_header: str) -> str:
+    s = (auth_header or "").strip()
+    if len(s) >= 7 and s[:6].lower() == "bearer" and s[6].isspace():
+        return s[7:].strip()
+    return ""
+
+
+def _is_loopback_ip(ip: str) -> bool:
+    s = (ip or "").strip().lower()
+    if s in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(s).is_loopback
+    except ValueError:
+        return False
+
+
+def _build_static_bearer_identity(request: Request, ip: str) -> CallerIdentity:
+    author = ""
+    hdr_raw = (request.headers.get("x-signet-client") or "").strip()
+    if hdr_raw and _SAFE_CLIENT_HDR_RE.match(hdr_raw) and hdr_raw.lower() not in RESERVED_ALIASES:
+        author = hdr_raw
+    if not author:
+        state = getattr(request, "state", None)
+        if state is not None:
+            sess_raw = str(
+                getattr(state, "mcp_session_client_name", "") or getattr(state, "mcp_client_name", "")
+            ).strip()
+            if sess_raw and _SAFE_CLIENT_HDR_RE.match(sess_raw) and sess_raw.lower() not in RESERVED_ALIASES:
+                author = sess_raw
+    if not author:
+        author = "local-bearer" if _is_loopback_ip(ip) else f"bearer-{ip}"
+    return CallerIdentity(
+        auth_kind="bearer",
+        principal_id=f"bearer:{author}",
+        author=author,
+        trust="agent",
+    )
+
+
+def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
+    family_id = str(info.get("family_id") or "").strip()
+    client_id = str(info.get("client_id") or "").strip()
+    principal_id = str(
+        info.get("principal_id") or (f"oauth:{family_id}" if family_id else f"oauth-client:{client_id}")
+    )
+    author = str(info.get("alias") or info.get("client_name") or "").strip() or "oauth-client"
+    if author.lower() in RESERVED_ALIASES:
+        suffix = family_id[4:8] if family_id.startswith("fam_") and len(family_id) >= 8 else (client_id[-4:] or "0000")
+        author = f"oauth-{suffix}"
+    return CallerIdentity(
+        auth_kind="oauth",
+        principal_id=principal_id,
+        author=author,
+        client_id=client_id,
+        family_id=family_id,
+        trust="agent",
+    )
+
+
+def _authenticate_bearer(ctx: GatewayContext, request: Request, tok: str, ip: str) -> CallerIdentity | None:
+    if not tok:
+        return None
+    cur_tok = ctx.runtime.get_api_token()
+    if getattr(ctx, "master_token_enabled", False) and cur_tok and hmac.compare_digest(tok, cur_tok):
+        return _build_static_bearer_identity(request, ip)
+    if not getattr(ctx, "oauth_enabled", False):
+        return None
+    resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
+    if callable(resolve_fn):
+        info = resolve_fn(tok)
+        if not info:
+            return None
+        return _identity_from_oauth_info(info)
+    if ctx.oauth_store.verify_access_token(tok):
+        return CallerIdentity(
+            auth_kind="oauth",
+            principal_id="oauth:unknown",
+            author="oauth-client",
+            trust="agent",
+        )
+    return None
+
+
+async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok: str, ip: str) -> CallerIdentity | None:
+    if not tok:
+        return None
+    cur_tok = ctx.runtime.get_api_token()
+    if getattr(ctx, "master_token_enabled", False) and cur_tok and hmac.compare_digest(tok, cur_tok):
+        return _build_static_bearer_identity(request, ip)
+    if not getattr(ctx, "oauth_enabled", False):
+        return None
+    resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
+    if callable(resolve_fn):
+        info = await asyncio.to_thread(resolve_fn, tok)
+        if not info:
+            return None
+        return _identity_from_oauth_info(info)
+    if await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok):
+        return CallerIdentity(
+            auth_kind="oauth",
+            principal_id="oauth:unknown",
+            author="oauth-client",
+            trust="agent",
+        )
+    return None
+
+
+def _attach_caller_identity(request: Request, identity: CallerIdentity) -> None:
+    if hasattr(request, "state"):
+        request.state.caller_identity = identity
+
+
+def get_caller_identity(request: Request) -> CallerIdentity:
+    """Return server-verified CallerIdentity attached to request.state (or a safe unknown fallback)."""
+    state = getattr(request, "state", None)
+    ident = getattr(state, "caller_identity", None) if state is not None else None
+    if isinstance(ident, CallerIdentity):
+        return ident
+    return CallerIdentity(
+        auth_kind="bearer",
+        principal_id="bearer:unknown",
+        author="unknown",
+        trust="agent",
+    )
+
+
+def _authenticate_tailscale(ctx, method, path, headers, ip, body):
+    """Tailscale-identity verification. Returns (CallerIdentity|None, reason)."""
+    allowlist = getattr(ctx, "ts_allowlist", None)
+    if allowlist is None:
+        return None, "identity_unavailable"
+    node, reason = ts_identity.verify_tailscale_request(
+        allowlist, method, path, headers, ip, body
+    )
+    if node is None:
+        return None, reason
+    return (
+        CallerIdentity(
+            auth_kind="tailscale",
+            principal_id=f"tailscale:{node}",
+            author=node,
+            trust="agent",
+        ),
+        "ok",
+    )
+
+
+async def _authenticate_tailscale_async(ctx, method, path, headers, ip, body):
+    return await asyncio.to_thread(
+        _authenticate_tailscale, ctx, method, path, headers, ip, body
+    )
+
+
+def _deny_identity(ctx, request, ip, reason):
+    """Record + audit + respond for a failed Tailscale-identity check."""
+    _record_auth_failure(ctx, ip)
+    status = 401 if reason in ("missing_identity_headers", "identity_unavailable") else 403
+    audit_event(ctx, ip, request.method, request.url.path, status, {"reason": f"tailscale_{reason}"})
+    headers = {"WWW-Authenticate": "Signet-Tailscale"} if status == 401 else None
+    return False, _error_json(
+        ctx,
+        status,
+        "Tailscale identity authentication failed",
+        hint="Sign the request with the node Ed25519 key and send "
+        "X-Signet-Node / X-Signet-Timestamp / X-Signet-Signature headers.",
+        headers=headers,
+    )
+
+
+async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
+    if ctx.runtime.is_setup_required():
+        return False, _setup_required_response(ctx)
+    ip = _client_ip(ctx, request)
+    now = time.monotonic()
+    bearer_tok = _extract_bearer_token(request.headers.get("authorization", ""))
+    has_bearer = bool(bearer_tok)
+
+    with ctx.auth_lock:
+        dq = _prune_auth_locked(ctx, now, ip)
+        is_limited = dq is not None and len(dq) >= AUTH_MAX_FAILS
+        can_recover = False
+        if is_limited and has_bearer:
+            last_rec = ctx.auth_recovery_last.get(ip, 0.0)
+            if (
+                (now - last_rec) >= AUTH_RECOVERY_COOLDOWN_S
+                and len(ctx.global_recovery_checks) < AUTH_GLOBAL_RECOVERY_MAX_PER_SEC
+            ):
+                ctx.auth_recovery_last[ip] = now
+                ctx.auth_recovery_last.move_to_end(ip)
+                ctx.global_recovery_checks.append(now)
+                can_recover = True
+
+    if is_limited:
+        if can_recover:
+            ident = await _authenticate_bearer_async(ctx, request, bearer_tok, ip)
+            if ident is not None:
+                _attach_caller_identity(request, ident)
+                with ctx.auth_lock:
+                    ctx.auth_fails.pop(ip, None)
+                    ctx.auth_recovery_last.pop(ip, None)
+                return True, None
+        audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
+        return False, _error_json(
+            ctx,
+            429,
+            "Too many failed auth attempts",
+            hint="Wait 2s and retry with a valid Authorization: Bearer <token> header.",
+            headers={"Retry-After": "2"},
+        )
+
+    # Internal sub-dispatches (built in-process by dispatch_internal) carry no
+    # client signature, so they cannot pass the per-request check below. They
+    # are only reachable from a tool call that already passed full
+    # authentication on the outer /mcp request, and the marker below is a
+    # scope key set only by server code -- it can never arrive from the
+    # network. Instead of trusting any stored identity, re-verify the caller
+    # independently: resolve the source IP with `tailscale whois` and require
+    # the node to be allowlisted. Fail closed on whois failure or a
+    # non-allowlisted node.
+    if getattr(ctx, "identity_auth_enabled", False) and request.scope.get("_orig_request") is not None:
+        allowlist = getattr(ctx, "ts_allowlist", None)
+        if allowlist is None:
+            return _deny_identity(ctx, request, ip, "identity_unavailable")
+        info = await asyncio.to_thread(ts_identity.resolve_node, ip)
+        node = (info or {}).get("name")
+        if node and allowlist.lookup(node) is not None:
+            _attach_caller_identity(
+                request,
+                CallerIdentity(
+                    auth_kind="tailscale",
+                    principal_id=f"tailscale:{node}",
+                    author=node,
+                    trust="agent",
+                ),
+            )
+            return True, None
+        # Whois check failed: fall through to the normal per-request checks
+        # below (signature, then bearer) instead of denying here, so internal
+        # dispatches carrying a forwarded Bearer token still authenticate.
+        # Fail-closed is preserved: the normal path denies when nothing works.
+
+    if getattr(ctx, "identity_auth_enabled", False):
+        clen = (request.headers.get("content-length") or "").strip()
+        try:
+            if clen and int(clen) > ctx.max_request_body_bytes:
+                audit_event(ctx, ip, request.method, request.url.path, 413, {"reason": "body_too_large"})
+                return False, _error_json(ctx, 413, "Request body exceeds limit")
+        except ValueError:
+            pass
+        body = await request.body()
+        ident, reason = await _authenticate_tailscale_async(
+            ctx, request.method, request.url.path, dict(request.headers), ip, body
+        )
+        if ident is not None:
+            _attach_caller_identity(request, ident)
+            return True, None
+        if not getattr(ctx, "master_token_enabled", False) and not getattr(ctx, "oauth_enabled", False):
+            return _deny_identity(ctx, request, ip, reason)
+        # else: fall through to bearer (break-glass)
+
+    if has_bearer:
+        ident = await _authenticate_bearer_async(ctx, request, bearer_tok, ip)
+        if ident is not None:
+            _attach_caller_identity(request, ident)
+            return True, None
+
+    _record_auth_failure(ctx, ip)
+    audit_event(ctx, ip, request.method, request.url.path, 401, {"reason": "unauthorized"})
+    return False, _error_json(
+        ctx,
+        401,
+        "Unauthorized",
+        hint="Pass a valid Authorization: Bearer <SIGNET_TOKEN> header.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _check_auth(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
+    if ctx.runtime.is_setup_required():
+        return False, _setup_required_response(ctx)
+    ip = _client_ip(ctx, request)
+    now = time.monotonic()
+    bearer_tok = _extract_bearer_token(request.headers.get("authorization", ""))
+    has_bearer = bool(bearer_tok)
+
+    with ctx.auth_lock:
+        dq = _prune_auth_locked(ctx, now, ip)
+        is_limited = dq is not None and len(dq) >= AUTH_MAX_FAILS
+        can_recover = False
+        if is_limited and has_bearer:
+            last_rec = ctx.auth_recovery_last.get(ip, 0.0)
+            if (
+                (now - last_rec) >= AUTH_RECOVERY_COOLDOWN_S
+                and len(ctx.global_recovery_checks) < AUTH_GLOBAL_RECOVERY_MAX_PER_SEC
+            ):
+                ctx.auth_recovery_last[ip] = now
+                ctx.auth_recovery_last.move_to_end(ip)
+                ctx.global_recovery_checks.append(now)
+                can_recover = True
+
+    if is_limited:
+        if can_recover:
+            ident = _authenticate_bearer(ctx, request, bearer_tok, ip)
+            if ident is not None:
+                _attach_caller_identity(request, ident)
+                with ctx.auth_lock:
+                    ctx.auth_fails.pop(ip, None)
+                    ctx.auth_recovery_last.pop(ip, None)
+                return True, None
+        audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
+        return False, _error_json(
+            ctx,
+            429,
+            "Too many failed auth attempts",
+            hint="Wait 2s and retry with a valid Authorization: Bearer <token> header.",
+            headers={"Retry-After": "2"},
+        )
+
+    # Internal sub-dispatches (built in-process by dispatch_internal): same
+    # treatment as the async path above -- the scope marker `_orig_request`
+    # is set only by server code and can never arrive from the network, so
+    # re-verify the caller by resolving the source IP with `tailscale whois`
+    # and requiring an allowlisted node. Fail closed otherwise.
+    if getattr(ctx, "identity_auth_enabled", False) and request.scope.get("_orig_request") is not None:
+        allowlist = getattr(ctx, "ts_allowlist", None)
+        if allowlist is None:
+            return _deny_identity(ctx, request, ip, "identity_unavailable")
+        info = ts_identity.resolve_node(ip)
+        node = (info or {}).get("name")
+        if node and allowlist.lookup(node) is not None:
+            _attach_caller_identity(
+                request,
+                CallerIdentity(
+                    auth_kind="tailscale",
+                    principal_id=f"tailscale:{node}",
+                    author=node,
+                    trust="agent",
+                ),
+            )
+            return True, None
+        # Whois check failed: fall through to the normal per-request checks
+        # below instead of denying here (see the async path above).
+
+    if getattr(ctx, "identity_auth_enabled", False):
+        # Sync path cannot read the request body, so signed requests with a
+        # body cannot be verified here; the live server always uses the
+        # async path. Bodiless requests (GET/HEAD/DELETE) are verified.
+        clen = (request.headers.get("content-length") or "").strip()
+        if request.method in ("GET", "HEAD", "DELETE") and clen in ("", "0"):
+            ident, reason = _authenticate_tailscale(
+                ctx, request.method, request.url.path, dict(request.headers), ip, b""
+            )
+            if ident is not None:
+                _attach_caller_identity(request, ident)
+                return True, None
+            if not getattr(ctx, "master_token_enabled", False) and not getattr(ctx, "oauth_enabled", False):
+                return _deny_identity(ctx, request, ip, reason)
+        elif not getattr(ctx, "master_token_enabled", False) and not getattr(ctx, "oauth_enabled", False):
+            return _deny_identity(ctx, request, ip, "sync_body_unavailable")
+        # else: fall through to bearer (break-glass)
+
+    if has_bearer:
+        ident = _authenticate_bearer(ctx, request, bearer_tok, ip)
+        if ident is not None:
+            _attach_caller_identity(request, ident)
+            return True, None
+
+    _record_auth_failure(ctx, ip)
+    audit_event(ctx, ip, request.method, request.url.path, 401, {"reason": "unauthorized"})
+    return False, _error_json(
+        ctx,
+        401,
+        "Unauthorized",
+        hint="Pass a valid Authorization: Bearer <SIGNET_TOKEN> header.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def _read_json_body(request: Request, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> dict[str, Any]:
+    cl_raw = request.headers.get("content-length")
+    if cl_raw is not None:
+        try:
+            if int(cl_raw) > max_bytes:
+                raise BodyTooLargeError(f"Request body exceeds {max_bytes} bytes")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise BodyTooLargeError(f"Request body exceeds {max_bytes} bytes")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    if not raw.strip():
+        return {}
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("JSON request body must be an object")
+    return data
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            tag = getattr(st, "st_reparse_tag", 0)
+            if tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _validate_raw_path_hygiene(raw_path: str) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path must be a string")
+    if "\x00" in raw_path:
+        raise ValueError("path must not contain NUL bytes")
+    cleaned = raw_path.strip()
+    if cleaned in ("", "."):
+        return cleaned
+
+    segs = cleaned.replace("\\", "/").split("/")
+    for idx, seg in enumerate(segs):
+        if not seg or seg in (".", ".."):
+            continue
+        if seg.endswith(".") or seg.endswith(" "):
+            raise GatewayPermissionError(
+                f"Path segment has forbidden trailing dot or space: {raw_path}",
+                hint="Remove trailing dots or spaces from every path segment.",
+            )
+        if ":" in seg:
+            is_win_drive = idx == 0 and len(segs) >= 2 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":"
+            if not is_win_drive:
+                raise GatewayPermissionError(
+                    f"Forbidden colon/ADS or bare drive in path: {raw_path}",
+                    hint="Use workspace-relative paths or full absolute paths (bare drive like 'D:' and NTFS ADS are blocked).",
+                )
+    return cleaned
+
+
+def _check_pre_resolve_links(
+    ctx: GatewayContext,
+    cleaned: str,
+    cand: Path,
+    *,
+    reject_links: bool,
+    base_root: Path | None = None,
+) -> None:
+    if not reject_links:
+        return
+    eff_root = base_root if base_root is not None else ctx.get_workspace_root()
+    if _is_link_or_junction(cand):
+        raise GatewayPermissionError(
+            f"Refusing symlink/junction path: {cleaned}",
+            hint="Target the canonical path inside the allowed workspace root without symlinks or junctions.",
+        )
+    if not Path(cleaned).is_absolute():
+        cur = eff_root
+        for seg in cleaned.replace("\\", "/").split("/"):
+            if not seg or seg == ".":
+                continue
+            cur = cur / seg
+            if seg != ".." and _is_link_or_junction(cur):
+                raise GatewayPermissionError(
+                    f"Refusing symlink/junction ancestor: {cleaned}",
+                    hint="Target the canonical path inside the allowed workspace root without traversing symlinks or junctions.",
+                )
+    else:
+        try:
+            norm_ws = os.path.normcase(str(eff_root))
+            norm_ws_prefix = norm_ws if norm_ws.endswith(os.sep) else (norm_ws + os.sep)
+            norm_cand = os.path.normcase(os.path.normpath(str(cand)))
+            if norm_cand.startswith(norm_ws_prefix):
+                rel_tail = os.path.normpath(str(cand))[len(str(eff_root)) :].lstrip("\\/")
+                cur = eff_root
+                for seg in rel_tail.replace("\\", "/").split("/"):
+                    if not seg or seg == ".":
+                        continue
+                    cur = cur / seg
+                    if _is_link_or_junction(cur):
+                        raise GatewayPermissionError(
+                            f"Refusing symlink/junction ancestor: {cleaned}",
+                            hint="Target the canonical path inside the allowed workspace root without traversing symlinks or junctions.",
+                        )
+        except OSError:
+            pass
+
+
+def _is_os_protected_system_path(resolved: Path) -> bool:
+    return cfg.is_os_protected_system_path(resolved)
+
+
+def _is_sensitive_path(
+    ctx: GatewayContext,
+    resolved: Path,
+    rel_posix: str,
+    *,
+    base_root: Path | None = None,
+) -> bool:
+    # Steel-wall control-plane isolation even when broad drive/home roots are enabled
+    if cfg._paths_same_or_inside(resolved, ctx.home_dir):
+        return True
+    if _is_os_protected_system_path(resolved):
+        return True
+    eff_root = base_root if base_root is not None else ctx.get_workspace_root()
+    low_rel = rel_posix.lower().strip("/")
+    try:
+        rel_parts = [p.lower() for p in resolved.relative_to(eff_root).parts]
+    except ValueError:
+        rel_parts = [p.lower() for p in resolved.parts]
+    if any(d in rel_parts for d in DENIED_DIR_NAMES):
+        return True
+    if any(low_rel == sub or low_rel.endswith("/" + sub) for sub in DENIED_REL_SUBPATHS):
+        return True
+    name_low = resolved.name.lower()
+    if name_low == ".git":
+        return True
+    if any(name_low.endswith(ts) for ts in SAFE_TEMPLATE_SUFFIXES):
+        base_before_tpl = name_low
+        for ts in SAFE_TEMPLATE_SUFFIXES:
+            if base_before_tpl.endswith(ts):
+                base_before_tpl = base_before_tpl[: -len(ts)]
+                break
+        if base_before_tpl.endswith((".pem", ".key", ".ppk", ".p12", ".pfx", ".jks", ".keystore", ".kdbx")):
+            return True
+        # Allow example/sample/template files (e.g. .env.example, secrets.yaml.sample) for developer UX.
+        return False
+    if any(fnmatch.fnmatch(name_low, pat) for pat in DENIED_NAME_GLOBS):
+        return True
+    stem_low = resolved.stem.lower()
+    suffix = resolved.suffix.lower()
+    is_sensitive_name = (
+        any(tok in name_low for tok in ("secret", "credential", "password", "passwd", "apikey", "api_key"))
+        or stem_low in ("token", "tokens")
+    )
+    if is_sensitive_name:
+        if suffix in SECRET_CONFIG_EXTS or not suffix:
+            return True
+        if suffix == ".txt":
+            if name_low not in SAFE_ENGINEERING_TXT_NAMES and not any(
+                name_low.startswith(pref) for pref in SAFE_ENGINEERING_TXT_PREFIXES
+            ):
+                return True
+        elif suffix not in SAFE_SOURCE_CODE_EXTS:
+            return True
+    return False
+
+
+def _format_display_rel(ctx: GatewayContext, resolved: Path) -> str:
+    ws = ctx.get_workspace_root()
+    try:
+        rel = resolved.relative_to(ws)
+        return rel.as_posix() if str(rel) != "." else "."
+    except ValueError:
+        pass
+    for alias, eroot in ctx.runtime.get_extra_roots().items():
+        try:
+            rel = resolved.relative_to(eroot)
+            rel_p = rel.as_posix()
+            return f"@{alias}" if rel_p in ("", ".") else f"@{alias}/{rel_p}"
+        except ValueError:
+            continue
+    return "."
+
+
+def _split_mount_prefix(ctx: GatewayContext, raw_path: str) -> tuple[Path, str, str]:
+    s = (raw_path or "").strip()
+    if s.startswith("@"):
+        norm = s.replace("\\", "/")
+        parts = norm.split("/", 1)
+        alias = parts[0][1:].strip().lower()
+        sub = parts[1] if len(parts) > 1 else "."
+        extra_roots = ctx.runtime.get_extra_roots()
+        if not alias or alias not in extra_roots:
+            avail = ", ".join(f"@{k}" for k in sorted(extra_roots)) or "(none configured)"
+            raise GatewayPermissionError(
+                f"Unknown extra workspace mount: {parts[0]}",
+                hint=f"Available extra mounts: {avail}. Configure SIGNET_EXTRA_ROOTS='alias=/path' in signet.env or /ui.",
+            )
+        return extra_roots[alias], f"@{alias}", (sub or ".")
+    return ctx.get_workspace_root(), "", s
+
+
+def _get_mount_mode(ctx: GatewayContext, root_prefix: str) -> str:
+    if not root_prefix or not root_prefix.startswith("@"):
+        return "rw"
+    alias = root_prefix[1:].strip().lower()
+    return ctx.runtime.get_mount_modes().get(alias, "rw")
+
+
+def _active_write_protected_root_files(ctx: GatewayContext) -> set[str]:
+    if ctx.runtime.get_security_profile() == "power":
+        return set(ALWAYS_WRITE_PROTECTED_ROOT_FILES)
+    return set(WRITE_PROTECTED_ROOT_FILES)
+
+
+def resolve_workspace_path_with_root(
+    ctx: GatewayContext,
+    raw_path: str,
+    *,
+    for_write: bool = False,
+    must_exist: bool = False,
+    reject_links: bool = False,
+) -> tuple[Path, str, Path, str]:
+    ws_root = ctx.get_workspace_root()
+    extra_roots = ctx.runtime.get_extra_roots()
+    base_root, root_prefix, inner_raw = _split_mount_prefix(ctx, raw_path)
+    cleaned = _validate_raw_path_hygiene(inner_raw)
+    if root_prefix and (Path(cleaned).is_absolute() or cleaned.startswith(("/", "\\"))):
+        raise GatewayPermissionError(
+            f"Absolute path not allowed after mount prefix {root_prefix}: {raw_path}",
+            hint=f"Use a relative path under {root_prefix}, e.g. '{root_prefix}/README.md'.",
+        )
+
+    if not root_prefix and cleaned not in ("", ".") and Path(cleaned).is_absolute():
+        cand = Path(cleaned)
+        resolved_probe = cand.resolve(strict=False)
+        matched_root: Path | None = None
+        matched_prefix = ""
+        try:
+            resolved_probe.relative_to(ws_root)
+            matched_root = ws_root
+        except ValueError:
+            for alias, eroot in extra_roots.items():
+                try:
+                    resolved_probe.relative_to(eroot)
+                    matched_root = eroot
+                    matched_prefix = f"@{alias}"
+                    break
+                except ValueError:
+                    continue
+        if matched_root is not None:
+            base_root = matched_root
+            root_prefix = matched_prefix
+    else:
+        cand = base_root if cleaned in ("", ".") else (base_root / cleaned)
+
+    _check_pre_resolve_links(ctx, cleaned, cand, reject_links=for_write or reject_links, base_root=base_root)
+
+    resolved = cand.resolve(strict=False)
+    try:
+        rel = resolved.relative_to(base_root)
+    except ValueError as exc:
+        raise GatewayPermissionError(
+            f"Path escapes workspace root: {raw_path}",
+            hint="Use a relative path inside WORKSPACE_ROOT (or an allowed @mount) without escaping '..' segments or external symlinks.",
+        ) from exc
+
+    rel_posix = rel.as_posix() if str(rel) != "." else ""
+    if _is_sensitive_path(ctx, resolved, rel_posix, base_root=base_root):
+        raise GatewayPermissionError(
+            f"Access denied for sensitive path: {raw_path}",
+            hint="Secret files, credential stores, and .git internals are blocked from direct file access.",
+        )
+
+    if for_write:
+        if root_prefix and _get_mount_mode(ctx, root_prefix) == "ro":
+            raise GatewayPermissionError(
+                f"Mount {root_prefix} is read-only (:ro): {raw_path}",
+                hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace or SIGNET_EXTRA_ROOTS to modify files under it.",
+            )
+        low_rel = rel_posix.lower()
+        if rel_posix == "":
+            raise GatewayPermissionError(
+                f"Write protected root directory: {raw_path}",
+                hint="Workspace and mount root directories cannot be overwritten or deleted directly.",
+            )
+        if not root_prefix and low_rel in ALWAYS_WRITE_PROTECTED_ROOT_FILES:
+            raise GatewayPermissionError(
+                f"Write protected path: {raw_path}",
+                hint="ACTIVE_SESSIONS.md is always read-only; use tool='session_sync' to update it.",
+            )
+        if (
+            not root_prefix
+            and low_rel in STANDARD_WRITE_PROTECTED_ROOT_FILES
+            and ctx.runtime.get_security_profile() != "power"
+        ):
+            raise GatewayPermissionError(
+                f"Write protected governance file: {raw_path}",
+                hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+            )
+        if ctx.protect_subdir_governance:
+            if resolved.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
+                low_rel == sub or low_rel.endswith("/" + sub) for sub in SUBDIR_GOVERNANCE_SUBPATHS
+            ):
+                raise GatewayPermissionError(
+                    f"Write protected governance file: {raw_path}",
+                    hint="SIGNET_PROTECT_SUBDIR_GOVERNANCE=1 blocks modifying subdirectory governance/IDE task files.",
+                )
+
+    if resolved.exists() and resolved.is_file() and os.stat(resolved).st_nlink > 1:
+        raise GatewayPermissionError(
+            f"Refusing hardlinked file: {raw_path}",
+            hint="Hardlinked files (st_nlink > 1) are blocked to prevent aliasing outside the workspace.",
+        )
+
+    if must_exist and not resolved.exists():
+        raise FileNotFoundError(f"Path not found: {raw_path}")
+
+    if root_prefix:
+        display_rel = f"{root_prefix}/{rel_posix}" if rel_posix else root_prefix
+    else:
+        display_rel = rel_posix or "."
+    return resolved, display_rel, base_root, root_prefix
+
+
+def resolve_workspace_path(
+    ctx: GatewayContext,
+    raw_path: str,
+    *,
+    for_write: bool = False,
+    must_exist: bool = False,
+    reject_links: bool = False,
+) -> tuple[Path, str]:
+    resolved, display_rel, _, _ = resolve_workspace_path_with_root(
+        ctx,
+        raw_path,
+        for_write=for_write,
+        must_exist=must_exist,
+        reject_links=reject_links,
+    )
+    return resolved, display_rel
+
+
+def _resolve_relative_to_cwd_with_root(
+    ctx: GatewayContext,
+    raw_arg: str,
+    cwd_resolved: Path,
+    *,
+    for_write: bool = False,
+    must_exist: bool = False,
+    reject_links: bool = False,
+) -> tuple[Path, str, Path, str]:
+    _validate_raw_path_hygiene(raw_arg)
+    s = raw_arg.strip()
+    if s.startswith("@") or s.startswith(("/", "\\")) or Path(s).is_absolute():
+        return resolve_workspace_path_with_root(
+            ctx, s, for_write=for_write, must_exist=must_exist, reject_links=reject_links
+        )
+    return resolve_workspace_path_with_root(
+        ctx,
+        str(cwd_resolved / s),
+        for_write=for_write,
+        must_exist=must_exist,
+        reject_links=reject_links,
+    )
+
+
+def _resolve_relative_to_cwd(
+    ctx: GatewayContext,
+    raw_arg: str,
+    cwd_resolved: Path,
+    *,
+    for_write: bool = False,
+    must_exist: bool = False,
+    reject_links: bool = False,
+) -> tuple[Path, str]:
+    resolved, rel, _, _ = _resolve_relative_to_cwd_with_root(
+        ctx,
+        raw_arg,
+        cwd_resolved,
+        for_write=for_write,
+        must_exist=must_exist,
+        reject_links=reject_links,
+    )
+    return resolved, rel

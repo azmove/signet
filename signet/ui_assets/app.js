@@ -1,0 +1,3535 @@
+let latestData = null;
+let currentLang = "zh";
+let currentView = "overview";
+let auditFilter = "all";
+let toastTimer = null;
+let pendingConfirmFn = null;
+let folderTarget = "workspace";
+let fpState = { current: "", parent: "", is_drives: false, dirs: [] };
+let obSelectedMode = "power";
+let hdImportMode = "auto";
+let haTab = "form";
+let activeDiffCpId = "";
+let discoveredSources = [];
+let consecutiveFetchFailures = 0;
+let isGatewayOffline = false;
+
+const MAX_OPEN_JOBS = 40;
+const MAX_OPEN_AUDIT = 60;
+const MAX_PROC_DRAFTS = 30;
+const MAX_OPEN_MEM = 40;
+const openJobIds = new Set();
+const openAuditKeys = new Set();
+const openMemIds = new Set();
+const procDrafts = new Map();
+
+let hubPresets = null;
+let hubPresetsLoading = false;
+let hubPresetsError = "";
+const addingPresets = new Set();
+
+let memorySubTab = "memory";
+let memLoaded = false;
+let memLoading = false;
+let memStale = false;
+let memError = "";
+let memItems = [];
+let memScopes = [];
+let memStats = {};
+let memSearchTimer = null;
+let memReqSeq = 0;
+
+let collabLoaded = false;
+let collabLoading = false;
+let collabStale = false;
+let collabError = "";
+let collabPosts = [];
+let collabThreads = [];
+let collabLeases = [];
+let collabFetchedAtMs = 0;
+let collabFilterThread = "";
+let collabReqSeq = 0;
+let lastMemSummarySig = "";
+const boardDraft = { scope: "global", thread_id: "default", kind: "directive", to_author: "", body: "" };
+let memDialogState = { mode: "create", id: "", seq: 0 };
+
+let lastSig = {
+  ovModes: "", glance: "", identity: "",
+  mounts: "", hub: "", hubPresets: "", procsList: "", jobs: "",
+  checkpoints: "", audit: "", obModes: "",
+  memList: "", collabPosts: "", collabLeases: "", collabThreads: ""
+};
+
+try {
+  const savedLang = localStorage.getItem("signet-lang");
+  if (savedLang === "en" || savedLang === "zh") currentLang = savedLang;
+  const savedView = localStorage.getItem("signet-view");
+  if (["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(savedView)) currentView = savedView;
+  const savedMemTab = localStorage.getItem("signet-mem-tab");
+  if (savedMemTab === "memory" || savedMemTab === "board") memorySubTab = savedMemTab;
+} catch (e) {}
+
+function tr() { return I18N[currentLang] || I18N.zh; }
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function addCappedSet(set, key, maxSize) {
+  if (!key) return;
+  set.delete(key);
+  set.add(key);
+  while (set.size > maxSize) {
+    const first = set.values().next().value;
+    if (first === undefined) break;
+    set.delete(first);
+  }
+}
+
+function pruneSetTo(set, allowedSet, maxSize) {
+  for (const k of Array.from(set)) {
+    if (!allowedSet.has(k)) set.delete(k);
+  }
+  while (set.size > maxSize) {
+    const first = set.values().next().value;
+    if (first === undefined) break;
+    set.delete(first);
+  }
+}
+
+function setCappedMap(map, key, val, maxSize) {
+  if (!key) return;
+  map.delete(key);
+  map.set(key, val);
+  while (map.size > maxSize) {
+    const first = map.keys().next().value;
+    if (first === undefined) break;
+    map.delete(first);
+  }
+}
+
+function pruneMapTo(map, allowedSet, maxSize) {
+  for (const k of Array.from(map.keys())) {
+    if (!allowedSet.has(k)) map.delete(k);
+  }
+  while (map.size > maxSize) {
+    const first = map.keys().next().value;
+    if (first === undefined) break;
+    map.delete(first);
+  }
+}
+
+async function copyText(text) {
+  const str = String(text ?? "");
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(str);
+      return;
+    } catch (e) {}
+  }
+  const host = document.querySelector("dialog[open]") || document.body;
+  const ta = document.createElement("textarea");
+  ta.value = str;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  ta.style.left = "-9999px";
+  ta.style.opacity = "0";
+  host.appendChild(ta);
+  try {
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, str.length);
+    const ok = document.execCommand("copy");
+    if (!ok) throw new Error("Clipboard unavailable");
+  } finally {
+    ta.remove();
+  }
+}
+
+function effectiveProfile(d) {
+  if (!d) return "standard";
+  if (d.security_profile === "power" || d.security_profile === "standard" || d.security_profile === "readonly") {
+    return d.security_profile;
+  }
+  if (d.read_only) return "readonly";
+  if (d.allow_shell) return "power";
+  return "standard";
+}
+
+function normalizeMounts(d) {
+  if (!d) return [];
+  if (Array.isArray(d.extra_mounts)) {
+    return d.extra_mounts.map(m => ({
+      alias: String(m.alias || ""),
+      path: String(m.path || ""),
+      mode: String(m.mode || "rw").toLowerCase() === "ro" ? "ro" : "rw"
+    })).filter(m => m.alias && m.path);
+  }
+  return Object.entries(d.extra_roots || {}).map(([alias, path]) => ({
+    alias: String(alias),
+    path: String(path),
+    mode: "rw"
+  }));
+}
+
+function normalizeHub(d) {
+  const h = (d && (d.mcp_hub || d.hub)) || {};
+  const servers = Array.isArray(h.servers) ? h.servers : [];
+  const total = typeof h.total_bridged_tools === "number"
+    ? h.total_bridged_tools
+    : servers.reduce((acc, s) => acc + (s.enabled ? (s.tool_count ?? (s.cached_tools || []).length) : 0), 0);
+  return { servers, total_bridged_tools: total };
+}
+
+function applyTheme(t, persist) {
+  if (t !== "light" && t !== "sage" && t !== "dark") t = "light";
+  document.documentElement.dataset.theme = t;
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.content = (t === "dark") ? "dark" : "light";
+  document.querySelectorAll("[data-theme-btn]").forEach(b => {
+    b.setAttribute("aria-pressed", String(b.dataset.themeBtn === t));
+  });
+  if (persist) {
+    try { localStorage.setItem("signet-theme", t); } catch (e) {}
+  }
+}
+
+function setLang(lang) {
+  currentLang = (lang === "en") ? "en" : "zh";
+  try { localStorage.setItem("signet-lang", currentLang); } catch (e) {}
+  resetSigs();
+  applyStaticLabels();
+  if (latestData) render(latestData);
+  renderHubPresets();
+  renderMemoryList();
+  renderCollabLeases();
+  renderCollabThreads();
+  renderCollabPosts();
+}
+
+function resetSigs() {
+  Object.keys(lastSig).forEach(k => { lastSig[k] = ""; });
+}
+
+function setView(v) {
+  if (!["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(v)) v = "overview";
+  currentView = v;
+  try { localStorage.setItem("signet-view", v); } catch (e) {}
+  syncVisibleView();
+  if (v === "hub" && hubPresets === null && !hubPresetsLoading) {
+    loadHubPresets(false);
+  }
+  if (v === "memory") {
+    syncMemorySubTabUI();
+    ensureMemoryViewLoaded();
+  }
+}
+
+function syncVisibleView() {
+  const isSetup = !!(latestData && latestData.setup_required);
+  document.getElementById("view-onboarding").hidden = !isSetup;
+  ["overview", "workspace", "hub", "memory", "runtime", "activity"].forEach(v => {
+    const sec = document.getElementById("view-" + v);
+    if (sec) sec.hidden = isSetup || (currentView !== v);
+  });
+  document.querySelectorAll(".nav-btn").forEach(b => {
+    if (!isSetup && b.dataset.view === currentView) {
+      b.setAttribute("aria-current", "page");
+    } else {
+      b.removeAttribute("aria-current");
+    }
+    b.disabled = isSetup;
+  });
+}
+
+function setText(id, txt) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = txt;
+}
+
+function setConnectionState(offline) {
+  isGatewayOffline = !!offline;
+  const badge = document.getElementById("rail-offline-badge");
+  if (badge) {
+    badge.textContent = tr().offlineBadge;
+    badge.hidden = !isGatewayOffline;
+  }
+  const railDot = document.getElementById("rail-dot");
+  if (railDot && isGatewayOffline) {
+    railDot.className = "dot offline";
+  }
+}
+
+function applyStaticLabels() {
+  const L = tr();
+  document.title = L.title;
+  document.documentElement.lang = currentLang === "zh" ? "zh-CN" : "en";
+  Object.entries(L.nav).forEach(([k, v]) => setText("nav-lbl-" + k, v));
+  document.querySelector('[data-theme-btn="light"]').textContent = L.themes.light;
+  document.querySelector('[data-theme-btn="sage"]').textContent = L.themes.sage;
+  document.querySelector('[data-theme-btn="dark"]').textContent = L.themes.dark;
+  document.querySelectorAll("[data-lang-btn]").forEach(b => {
+    b.setAttribute("aria-pressed", String(b.dataset.langBtn === currentLang));
+  });
+  setText("rail-lock-note", L.railLock);
+  setText("rail-offline-badge", L.offlineBadge);
+
+  // Onboarding
+  setText("ob-title", L.obTitle);
+  setText("ob-sub", L.obSub);
+  setText("ob-s1-title", L.obS1Title);
+  setText("ob-s1-desc", L.obS1Desc);
+  document.getElementById("ob-ws-input").placeholder = L.obS1Ph;
+  setText("ob-browse-btn", L.browse);
+  setText("ob-s2-title", L.obS2Title);
+  setText("ob-s2-desc", L.obS2Desc);
+  setText("ob-submit-btn", L.obSubmit);
+
+  // Overview
+  setText("ov-title", L.ovTitle);
+  setText("ov-sub", L.ovSub);
+  setText("btn-refresh-ov", L.refreshNow);
+  setText("pause-title", L.pauseTitle);
+  setText("btn-copy-url", L.copyMcp);
+  setText("guide-summary", L.guideSummary);
+  document.getElementById("guide-steps").innerHTML = L.guideSteps.map(s => "<li>" + esc(s) + "</li>").join("");
+  setText("btn-copy-snippet", L.connectCopyBtn);
+  setText("job-log-title", L.jobLogTitle);
+  setText("job-log-copy", L.jobLogCopy);
+  setText("job-log-cancel", L.jobLogCancel);
+  setText("job-log-close", L.close);
+  renderConnectSnippet();
+  setText("mode-heading", L.modeHeading);
+  setText("mode-sub", L.modeSub);
+  setText("mode-live-pill", L.modeLive);
+  setText("identity-heading", L.identityHeading);
+  setText("identity-sub", L.identitySub);
+  setText("identity-status-title", L.identityStatusTitle);
+  setText("identity-status-desc", L.identityStatusDesc);
+  setText("identity-node-lbl", L.identityNodeLbl);
+  setText("identity-node-id-lbl", L.identityNodeIdLbl);
+  setText("identity-public-key-lbl", L.identityPublicKeyLbl);
+  setText("btn-identity-add", L.identityAddBtn);
+  setText("identity-keygen-hint", L.identityKeygenHint);
+  const idNodeIn = document.getElementById("identity-node-input");
+  if (idNodeIn) idNodeIn.placeholder = L.identityNodePh;
+  const idNodeIdIn = document.getElementById("identity-node-id-input");
+  if (idNodeIdIn) idNodeIdIn.placeholder = L.identityNodeIdPh;
+  const idKeyIn = document.getElementById("identity-public-key-input");
+  if (idKeyIn) idKeyIn.placeholder = L.identityPublicKeyPh;
+
+  // Workspace
+  setText("ws-title", L.wsTitle);
+  setText("ws-sub", L.wsSub);
+  setText("ws-primary-sec", L.wsPrimarySec);
+  setText("ws-primary-title", L.wsPrimaryTitle);
+  setText("ws-primary-desc", L.wsPrimaryDesc);
+  setText("ws-browse-btn", L.browse);
+  setText("ws-mounts-title", L.wsMountsTitle);
+  setText("ws-mounts-desc", L.wsMountsDesc);
+  setText("ws-add-mount-btn", L.wsAddMount);
+  setText("ws-shield-title", L.wsShieldTitle);
+  setText("ws-shield-desc", L.wsShieldDesc);
+  setText("ws-broad-title", L.wsBroadTitle);
+  setText("ws-broad-desc", L.wsBroadDesc);
+  setText("ws-broad-active-msg", L.wsBroadActiveMsg);
+  setText("ws-mount-all-btn", L.wsMountAllBtn);
+  setText("ws-desktop-sec", L.wsDesktopSec);
+  setText("ws-desktop-sub", L.wsDesktopSub);
+  setText("ws-desktop-title", L.wsDesktopTitle);
+  setText("ws-desktop-desc", L.wsDesktopDesc);
+  setText("ws-clip-title", L.wsClipTitle);
+  setText("ws-clip-badge", L.wsClipBadge);
+  setText("ws-clip-desc", L.wsClipDesc);
+  setText("ws-vision-sec", L.wsVisionSec);
+  setText("ws-vision-sub", L.wsVisionSub);
+  setText("ws-vision-title", L.wsVisionTitle);
+  setText("ws-vision-desc", L.wsVisionDesc);
+  setText("ws-vision-config-btn", L.wsVisionConfigBtn);
+  setText("ws-token-sec", L.wsTokenSec);
+  setText("ws-token-sub", L.wsTokenSub);
+  setText("ws-tok-title", L.wsTokTitle);
+  setText("ws-tok-full-btn", L.wsTokFullBtn);
+  setText("ws-tok-lite-btn", L.wsTokLiteBtn);
+  setText("ws-tok-prompt-btn", L.wsTokPromptBtn);
+  const pBtn = document.getElementById("ws-tok-prompt-btn");
+  if (pBtn && L.wsTokPromptTitle) pBtn.title = L.wsTokPromptTitle;
+  setText("ws-tok-hub-jump-btn", L.wsTokHubJumpBtn);
+  setText("ws-toolsets-title", L.wsToolsetsTitle);
+  setText("ws-toolsets-desc", L.wsToolsetsDesc);
+  setText("ws-autocompact-title", L.wsAutoCompactTitle);
+  setText("ws-autocompact-desc", L.wsAutoCompactDesc);
+
+  // Vision dialog
+  setText("vdlg-title", L.vdlgTitle);
+  setText("vdlg-sub", L.vdlgSub);
+  setText("vdlg-presets-lbl", L.vdlgPresetsLbl);
+  setText("vdlg-preset-ollama", L.vdlgPresetOllama);
+  setText("vdlg-preset-lmstudio", L.vdlgPresetLmStudio);
+  setText("vdlg-preset-gemini", L.vdlgPresetGemini);
+  setText("vdlg-preset-ocr", L.vdlgPresetOcr);
+  setText("vdlg-provider-lbl", L.vdlgProviderLbl);
+  setText("vdlg-opt-off", L.vdlgOptOff);
+  setText("vdlg-opt-gemini", L.vdlgOptGemini);
+  setText("vdlg-opt-openai", L.vdlgOptOpenAI);
+  setText("vdlg-opt-ocr", L.vdlgOptOcr);
+  setText("vdlg-url-lbl", L.vdlgUrlLbl);
+  setText("vdlg-model-lbl", L.vdlgModelLbl);
+  setText("vdlg-key-lbl", L.vdlgKeyLbl);
+  setText("vdlg-clear-key-lbl", L.vdlgClearKeyLbl);
+  setText("vdlg-auto-lbl", L.vdlgAutoLbl);
+  setText("vdlg-cancel", L.cancel);
+  setText("vdlg-save", L.vdlgSave);
+
+  // Mount dialog
+  setText("mdlg-title", L.mdlgTitle);
+  setText("mdlg-sub", L.mdlgSub);
+  setText("mdlg-path-lbl", L.mdlgPathLbl);
+  document.getElementById("mdlg-path").placeholder = L.mdlgPathPh;
+  setText("mdlg-browse-btn", L.browseShort);
+  setText("mdlg-alias-lbl", L.mdlgAliasLbl);
+  document.getElementById("mdlg-alias").placeholder = L.mdlgAliasPh;
+  setText("mdlg-mode-lbl", L.mdlgModeLbl);
+  setText("mdlg-opt-rw", L.mdlgOptRW);
+  setText("mdlg-opt-ro", L.mdlgOptRO);
+  setText("mdlg-cancel", L.cancel);
+  setText("mdlg-save", L.save);
+
+  // Folder picker
+  setText("fp-sub", L.fpSub);
+  setText("fp-go-btn", L.fpGo);
+  document.getElementById("fp-filter-input").placeholder = L.fpFilterPh;
+  setText("fp-cancel-btn", L.cancel);
+  setText("fp-select-btn", L.fpSelect);
+
+  // Hub
+  setText("hub-title", L.hubTitle);
+  setText("hub-sub", L.hubSub);
+  setText("hub-discover-btn", L.hubDiscoverBtn);
+  setText("hub-add-btn", L.hubAddBtn);
+  setText("hub-presets-title", L.hubPresetsTitle);
+  setText("hub-presets-sub", L.hubPresetsSub);
+  setText("hub-presets-refresh-btn", L.hubPresetsRefresh);
+  const hubHelpBtn = document.getElementById("hub-help-btn");
+  if (hubHelpBtn) { hubHelpBtn.title = L.hubHelpTitle; hubHelpBtn.setAttribute("aria-label", L.hubHelpTitle); }
+  setText("hub-guide-direct-lbl", L.hubGuideDirectLbl);
+  setText("hub-guide-direct-desc", L.hubGuideDirectDesc);
+  setText("hub-guide-catalog-lbl", L.hubGuideCatalogLbl);
+  setText("hub-guide-catalog-desc", L.hubGuideCatalogDesc);
+  setText("hd-title", L.hdTitle);
+  setText("hd-sub", L.hdSub);
+  setText("hd-cancel", L.cancel);
+  setText("hd-import-btn", L.hdImportBtn);
+  const hdAutoBtn = document.querySelector('[data-hd-mode="auto"]');
+  if (hdAutoBtn) { hdAutoBtn.textContent = L.hdModeAuto; hdAutoBtn.title = L.hdModeAutoTitle; }
+  const hdDirectBtn = document.querySelector('[data-hd-mode="direct"]');
+  if (hdDirectBtn) { hdDirectBtn.textContent = L.hdModeDirect; hdDirectBtn.title = L.hubDirectTitle; }
+  const hdCatalogBtn = document.querySelector('[data-hd-mode="catalog"]');
+  if (hdCatalogBtn) { hdCatalogBtn.textContent = L.hdModeCatalog; hdCatalogBtn.title = L.hubCatalogTitle; }
+  setText("ha-title", L.haTitle);
+  setText("ha-sub", L.haSub);
+  setText("ha-tab-form", L.haTabForm);
+  setText("ha-tab-json", L.haTabJson);
+  setText("ha-name-lbl", L.haNameLbl);
+  setText("ha-cmd-lbl", L.haCmdLbl);
+  setText("ha-args-lbl", L.haArgsLbl);
+  setText("ha-cwd-lbl", L.haCwdLbl);
+  setText("ha-cwd-browse", L.browseShort);
+  setText("ha-env-lbl", L.haEnvLbl);
+  setText("ha-json-lbl", L.haJsonLbl);
+  setText("ha-mode-lbl", L.haModeLbl);
+  setText("ha-opt-direct", L.haOptDirect);
+  setText("ha-opt-catalog", L.haOptCatalog);
+  setText("ha-ro-lbl", L.haRoLbl);
+  setText("ha-cancel", L.cancel);
+  setText("ha-save", L.haSave);
+
+  // Memory & Collab Board
+  setText("mem-title", L.memTitle);
+  setText("mem-toggle-lbl", L.memToggleLbl);
+  setText("btn-mem-add", L.memAddBtn);
+  setText("btn-refresh-mem", L.refreshNow);
+  setText("mem-disabled-note", L.memDisabledNote);
+  setText("btn-mem-reenable", L.memReenableBtn);
+  setText("btn-mem-yield-ext", L.memExtYieldBtn);
+  setText("mem-tab-memory-lbl", L.memTabMemory);
+  setText("mem-tab-board-lbl", L.memTabBoard);
+  const memSearchEl = document.getElementById("mem-search");
+  if (memSearchEl) memSearchEl.placeholder = L.memSearchPh;
+  setText("mem-scope-opt-all", L.memScopeAll);
+  setText("mem-kind-opt-all", L.memKindAll);
+  ["rule", "preference", "decision", "fact", "pitfall"].forEach(k => {
+    const kLbl = (L.memKinds && L.memKinds[k]) ? (L.memKinds[k] + " (" + k + ")") : k;
+    setText("mem-kind-opt-" + k, kLbl);
+    setText("mem-dlg-opt-" + k, kLbl);
+  });
+  setText("mem-filter-pinned-lbl", L.memPinnedOnly);
+  setText("btn-mem-export", L.memExportBtn);
+
+  setText("collab-leases-title", L.collabLeasesTitle);
+  setText("collab-form-scope-lbl", L.collabFormScopeLbl);
+  setText("collab-form-thread-lbl", L.collabFormThreadLbl);
+  setText("collab-form-kind-lbl", L.collabFormKindLbl);
+  setText("collab-form-to-lbl", L.collabFormToLbl);
+  const collabToEl = document.getElementById("collab-post-to");
+  if (collabToEl) collabToEl.placeholder = L.collabFormToPh;
+  const collabBodyEl = document.getElementById("collab-post-body");
+  if (collabBodyEl) collabBodyEl.placeholder = L.collabFormBodyPh;
+  setText("collab-post-submit", L.collabFormSubmit);
+  setText("collab-fkind-all", L.collabKindAll);
+  ["directive", "handoff", "finding", "question"].forEach(k => {
+    const cLbl = (L.collabKinds && L.collabKinds[k]) || k;
+    setText("collab-opt-" + k, cLbl + " (" + k + ")");
+    setText("collab-fkind-" + k, cLbl);
+  });
+  setText("btn-copy-handoff", L.collabCopyHandoff);
+
+  // Memory Dialog
+  setText("mem-dlg-scope-lbl", L.memDlgScopeLbl);
+  const mdScope = document.getElementById("mem-dlg-scope");
+  if (mdScope) mdScope.placeholder = L.memDlgScopePh;
+  setText("mem-dlg-kind-lbl", L.memDlgKindLbl);
+  setText("mem-dlg-title-lbl", L.memDlgTitleLbl);
+  const mdTitleIn = document.getElementById("mem-dlg-title-in");
+  if (mdTitleIn) mdTitleIn.placeholder = L.memDlgTitlePh;
+  setText("mem-dlg-summary-lbl", L.memDlgSummaryLbl);
+  const mdSum = document.getElementById("mem-dlg-summary");
+  if (mdSum) mdSum.placeholder = L.memDlgSummaryPh;
+  setText("mem-dlg-content-lbl", L.memDlgContentLbl);
+  const mdContent = document.getElementById("mem-dlg-content");
+  if (mdContent) mdContent.placeholder = L.memDlgContentPh;
+  setText("mem-dlg-tags-lbl", L.memDlgTagsLbl);
+  const mdTags = document.getElementById("mem-dlg-tags");
+  if (mdTags) mdTags.placeholder = L.memDlgTagsPh;
+  setText("mem-dlg-pinned-lbl", L.memDlgPinnedLbl);
+  setText("mem-dlg-cancel", L.cancel);
+  setText("mem-dlg-save", L.save);
+
+  // Runtime
+  setText("rt-title", L.rtTitle);
+  setText("rt-sub", L.rtSub);
+  setText("btn-refresh-rt", L.refreshNow);
+  setText("procs-title", L.procsTitle);
+  setText("procs-desc", L.procsDesc);
+  setText("jobs-title", L.jobsTitle);
+  setText("jobs-desc", L.jobsDesc);
+
+  // Activity
+  setText("act-title", L.actTitle);
+  setText("act-sub", L.actSub);
+  setText("btn-refresh-act", L.refreshNow);
+  setText("cp-title", L.cpTitle);
+  setText("cp-desc", L.cpDesc);
+  setText("audit-title", L.auditTitle);
+  setText("audit-desc", L.auditDesc);
+  document.querySelector('[data-filter="all"]').textContent = L.filterAll;
+  document.querySelector('[data-filter="mut"]').textContent = L.filterMut;
+  document.querySelector('[data-filter="err"]').textContent = L.filterErr;
+  document.getElementById("audit-search").placeholder = L.searchPh;
+  setText("diff-title", L.diffTitle);
+  setText("diff-close", L.close);
+  setText("diff-restore-btn", L.cpRestoreBtn);
+  setText("confirm-cancel", L.cancel);
+
+  renderOnboardingModes();
+}
+
+function announce(msg) {
+  if (typeof document.ariaNotify === "function") {
+    try { document.ariaNotify(msg); return; } catch (e) {}
+  }
+  const live = document.getElementById("aria-live-fallback");
+  if (live) {
+    live.textContent = "";
+    setTimeout(() => { live.textContent = msg; }, 20);
+  }
+}
+
+function hideToast() {
+  clearTimeout(toastTimer);
+  const el = document.getElementById("toast-pop");
+  if (!el) return;
+  if (typeof el.hidePopover === "function") {
+    try { el.hidePopover(); } catch (e) {}
+  } else {
+    el.classList.remove(":popover-open");
+  }
+}
+
+function showToast(msg) {
+  announce(msg);
+  if (document.querySelector("dialog[open]")) return;
+  const el = document.getElementById("toast-pop");
+  const txt = document.getElementById("toast-msg");
+  if (!el || !txt) return;
+  txt.textContent = msg;
+  if (typeof el.showPopover === "function") {
+    try { el.showPopover(); } catch (e) {}
+  } else {
+    el.classList.add(":popover-open");
+  }
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    if (el.contains(document.activeElement)) return;
+    hideToast();
+  }, 3200);
+}
+
+function setDlgErr(id, msg) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = msg || "";
+  el.classList.toggle("show", !!msg);
+  if (msg) announce(msg);
+}
+
+let activeUiCsrf = UI_CSRF;
+
+async function refreshUiCsrfToken() {
+  try {
+    const r = await fetch("/ui", { cache: "no-store", credentials: "same-origin" });
+    if (!r.ok) return false;
+    const html = await r.text();
+    const m = html.match(/const\s+UI_CSRF\s*=\s*"([^"]+)"/);
+    if (m && m[1] && m[1] !== activeUiCsrf) {
+      activeUiCsrf = m[1];
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+async function apiPost(path, body, _retried) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Signet-UI-CSRF": activeUiCsrf },
+    body: JSON.stringify(body || {})
+  });
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (r.status === 403 && !_retried && /csrf/i.test(String(data.error || ""))) {
+    const refreshed = await refreshUiCsrfToken();
+    if (refreshed) {
+      return apiPost(path, body, true);
+    }
+  }
+  if (!r.ok || data.ok === false) {
+    throw new Error(data.error || ("HTTP " + r.status));
+  }
+  return data;
+}
+
+async function apiDelete(path, _retried) {
+  const r = await fetch(path, {
+    method: "DELETE",
+    headers: { "X-Signet-UI-CSRF": activeUiCsrf }
+  });
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (r.status === 403 && !_retried && /csrf/i.test(String(data.error || ""))) {
+    const refreshed = await refreshUiCsrfToken();
+    if (refreshed) {
+      return apiDelete(path, true);
+    }
+  }
+  if (!r.ok || data.ok === false) {
+    throw new Error(data.error || ("HTTP " + r.status));
+  }
+  return data;
+}
+
+function openModal(id) {
+  const dlg = document.getElementById(id);
+  if (!dlg) return;
+  dlg.returnValue = "";
+  if (!dlg.open) dlg.showModal();
+}
+
+function closeModal(id) {
+  const dlg = document.getElementById(id);
+  if (dlg && dlg.open) dlg.close("cancel");
+}
+
+function openConfirm(title, desc, confirmLabel, onConfirm) {
+  setText("confirm-title", title);
+  setText("confirm-desc", desc);
+  setText("confirm-ok", confirmLabel || tr().confirm);
+  pendingConfirmFn = onConfirm;
+  openModal("confirm-dialog");
+}
+
+function wireAllDialogs() {
+  document.querySelectorAll("dialog").forEach(dlg => {
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOut = false;
+      dlg.addEventListener("pointerdown", (e) => { pressedOut = (e.target === dlg) && outside(e); });
+      dlg.addEventListener("pointerup", (e) => { if (pressedOut && e.target === dlg && outside(e)) dlg.close("cancel"); });
+    }
+  });
+
+  const cfm = document.getElementById("confirm-dialog");
+  cfm.addEventListener("close", async () => {
+    const choice = cfm.returnValue;
+    cfm.returnValue = "";
+    const fn = pendingConfirmFn;
+    pendingConfirmFn = null;
+    if (choice === "confirm" && typeof fn === "function") {
+      try { await fn(); } catch (e) { showToast(tr().toastErr(e.message)); }
+    }
+  });
+}
+
+function fmtTime(ts) {
+  if (!ts) return "-";
+  try {
+    const d = (typeof ts === "number") ? new Date(ts * 1000) : new Date(ts);
+    if (!isNaN(d.getTime())) {
+      return d.toLocaleTimeString(currentLang === "zh" ? "zh-CN" : "en-US", { hour12: false });
+    }
+  } catch (e) {}
+  return String(ts).slice(11, 19) || "-";
+}
+
+function fmtDateTime(ts) {
+  if (!ts) return "-";
+  try {
+    const d = (typeof ts === "number") ? new Date(ts * 1000) : new Date(ts);
+    if (!isNaN(d.getTime())) {
+      return d.toLocaleString(currentLang === "zh" ? "zh-CN" : "en-US", {
+        month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+      });
+    }
+  } catch (e) {}
+  return fmtTime(ts);
+}
+
+function fmtCountdown(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const mm = Math.floor(s / 60);
+  const ss = s % 60;
+  return String(mm) + ":" + (ss < 10 ? ("0" + ss) : String(ss));
+}
+
+function statusPillHtml(st, exitCode) {
+  const L = tr();
+  const label = (L.stLabels && L.stLabels[st]) || st;
+  const cls = st === "succeeded" ? "ok" : (st === "running" || st === "queued" ? "info" : "danger");
+  const code = (exitCode !== null && exitCode !== undefined) ? (" (" + esc(exitCode) + ")") : "";
+  return '<span class="pill ' + cls + '">' + esc(label) + code + '</span>';
+}
+
+function httpStatusPill(code) {
+  const n = Number(code) || 0;
+  const cls = n >= 200 && n < 300 ? "ok" : (n === 423 || n === 403 ? "warn" : (n >= 400 ? "danger" : ""));
+  const sym = n >= 200 && n < 300 ? "✓ " : (n === 423 ? "⏸ " : (n >= 400 ? "✕ " : ""));
+  return '<span class="pill mono ' + cls + '">' + sym + esc(code) + '</span>';
+}
+
+function renderModeCardsHtml(activeId, actionName) {
+  const L = tr();
+  return L.modes.map(m => {
+    const checked = (m.id === activeId);
+    return '<button type="button" class="mode-card" role="radio" aria-checked="' + String(checked) + '" data-action="' + esc(actionName) + '" data-mode="' + esc(m.id) + '">' +
+      '<div class="mode-card-top">' +
+        '<span class="mode-name">' + esc(m.name) + '</span>' +
+        '<span class="mode-check" aria-hidden="true">' + (checked ? "✓" : "") + '</span>' +
+      '</div>' +
+      '<span class="mode-tag">' + esc(m.badge) + '</span>' +
+      '<span class="mode-desc">' + esc(m.desc) + '</span>' +
+    '</button>';
+  }).join("");
+}
+
+function renderOnboardingModes() {
+  const sig = currentLang + "|" + obSelectedMode;
+  if (sig === lastSig.obModes) return;
+  lastSig.obModes = sig;
+  const el = document.getElementById("ob-mode-group");
+  if (el) el.innerHTML = renderModeCardsHtml(obSelectedMode, "select-ob-mode");
+}
+
+function humanizeCheckpointAction(act) {
+  const mapZh = {
+    write: "写入文件", files_write: "写入文件",
+    patch: "修改文件补丁", files_patch: "修改文件补丁",
+    patch_multi: "多文件原子补丁", files_patch_multi: "多文件原子补丁",
+    move: "移动或重命名文件", files_move: "移动或重命名文件",
+    delete: "删除文件或目录", files_delete: "删除文件或目录"
+  };
+  const mapEn = {
+    write: "Write file", files_write: "Write file",
+    patch: "Patch file", files_patch: "Patch file",
+    patch_multi: "Multi-file patch", files_patch_multi: "Multi-file patch",
+    move: "Move / rename", files_move: "Move / rename",
+    delete: "Delete path", files_delete: "Delete path"
+  };
+  const k = String(act || "").toLowerCase();
+  return (currentLang === "zh" ? mapZh[k] : mapEn[k]) || act || (currentLang === "zh" ? "文件变更" : "File change");
+}
+
+function humanizeAuditEvent(a) {
+  const p = String(a.path || "");
+  const m = String(a.method || "").toUpperCase();
+  const det = (a.detail && typeof a.detail === "object") ? a.detail : {};
+  const zh = currentLang === "zh";
+  const target = det.path || det.target || det.src || det.tool || det.name || det.preset_id || det.proc_id || det.job_id || det.cp_id || "";
+  const suffix = target ? (" " + String(target)) : "";
+  const batchCount = det.count ?? det.succeeded ?? det.requested;
+  const shellCmd = det.cmd || det.command || "";
+
+  if (p === "/v1/files/read") return (zh ? "读取文件" : "Read file") + suffix;
+  if (p === "/v1/files/read_batch") {
+    return (zh ? "批量读取文件" : "Batch read files") + (batchCount !== undefined && batchCount !== null ? (" (" + batchCount + ")") : "");
+  }
+  if (p === "/v1/files/read_image") return (zh ? "读取图片" : "Read image") + suffix;
+  if (p === "/v1/files/patch") return (zh ? "修改文件补丁" : "Patch file") + suffix;
+  if (p === "/v1/files/patch_multi") {
+    let filesTag = "";
+    if (Array.isArray(det.files) && det.files.length) {
+      const names = det.files.map(f => typeof f === "string" ? f : (f && f.path ? String(f.path) : "")).filter(Boolean);
+      filesTag = names.length
+        ? (" " + names.slice(0, 2).join(", ") + (names.length > 2 ? (" +" + (names.length - 2)) : ""))
+        : (" (" + det.files.length + ")");
+    } else if (typeof det.files === "string" && det.files) {
+      filesTag = " " + det.files;
+    } else if (batchCount !== undefined && batchCount !== null) {
+      filesTag = " (" + batchCount + ")";
+    } else {
+      filesTag = suffix;
+    }
+    return (zh ? "多文件原子补丁" : "Multi-file patch") + filesTag;
+  }
+  if (p === "/v1/files/write") return (zh ? "写入文件" : "Write file") + suffix;
+  if (p === "/v1/files/move") return (zh ? "移动或重命名文件" : "Move file") + (det.src ? (" " + det.src + (det.dst ? " -> " + det.dst : "")) : suffix);
+  if (p === "/v1/files/delete") return (zh ? "删除文件" : "Delete path") + suffix;
+  if (p === "/v1/files/search") return (zh ? "搜索代码内容" : "Search code") + (det.pattern ? (" [" + String(det.pattern).slice(0, 32) + "]") : "");
+  if (p === "/v1/files/search_batch") {
+    const cnt = det.count ?? det.queries ?? batchCount;
+    return (zh ? "批量搜索代码" : "Batch search code") + (cnt !== undefined && cnt !== null ? (" (" + cnt + ")") : "");
+  }
+  if (p === "/v1/files/glob") return (zh ? "按模式查找文件" : "Glob files") + (det.pattern ? (" " + det.pattern) : "");
+  if (p === "/v1/files/list") return (zh ? "列出目录内容" : "List directory") + suffix;
+  if (p === "/v1/files/outline") return (zh ? "查看代码大纲" : "Inspect code outline") + suffix;
+  if (p === "/v1/shell") return (zh ? "执行终端命令" : "Run shell command") + (shellCmd ? (" " + String(shellCmd).slice(0, 48)) : "");
+  if (p === "/v1/exec") return (zh ? "运行开发工具" : "Run dev tool") + suffix;
+  if (p === "/v1/desktop/handoff") return (zh ? "桌面协作动作" : "Desktop handoff") + (det.action ? (" " + String(det.action)) : suffix);
+  if (p.startsWith("/v1/procs")) return (zh ? "操作后台进程" : "Manage background process") + suffix;
+  if (p === "/v1/net/local_http") return (zh ? "探测本机 HTTP 端口" : "Probe local HTTP") + (det.port ? (" :" + det.port) : "");
+  if (p.startsWith("/jobs")) {
+    if (m === "POST" && p.endsWith("/cancel")) return (zh ? "终止异步任务" : "Cancel async job") + suffix;
+    if (m === "POST") return (zh ? "提交异步任务" : "Submit async job") + suffix;
+    return (zh ? "查询异步任务状态" : "Inspect async job") + suffix;
+  }
+  if (p === "/mcp") {
+    if (det.tool) return (zh ? "MCP 调用工具 " : "MCP tool ") + det.tool;
+    if (det.method) return (zh ? "MCP 请求 " : "MCP ") + det.method;
+    return zh ? "MCP 协议交互" : "MCP request";
+  }
+  if (p === "/_local/api/pause") return det.writes_paused ? (zh ? "开启紧急写入暂停" : "Enabled emergency write pause") : (zh ? "恢复工作区写入" : "Resumed workspace writes");
+  if (p === "/_local/api/config") return zh ? "热更新网关配置" : "Updated live gateway config";
+  if (p === "/_local/api/runtime-url") return zh ? "同步运行期隧道地址" : "Synced runtime tunnel URL";
+  if (p === "/_local/api/allowlist/add") return (zh ? "保存白名单节点" : "Saved allowlisted node") + (det.node ? (" " + det.node) : "");
+  if (p === "/_local/api/allowlist/remove") return (zh ? "移除白名单节点" : "Removed allowlisted node") + (det.node ? (" " + det.node) : "");
+  if (p.startsWith("/_local/api/memory")) return (zh ? "管理本地记忆" : "Manage local memory") + suffix;
+  if (p.startsWith("/_local/api/collab")) return (zh ? "操作协作板" : "Collab board action") + suffix;
+  if (p === "/_local/api/hub/preset") return (zh ? "添加 MCP 预设" : "Added MCP preset") + (det.preset_id ? (" " + det.preset_id) : "");
+  if (p.startsWith("/_local/api/hub")) return (zh ? "管理本地 MCP 聚合" : "Manage local MCP Hub") + suffix;
+  if (p.startsWith("/_local/api/checkpoints") && p.endsWith("/restore")) return (zh ? "回滚文件快照" : "Restored file snapshot") + suffix;
+  if (p.startsWith("/_local/api/procs")) return (zh ? "控制后台进程" : "Control background process") + suffix;
+  return (m ? m + " " : "") + p + suffix;
+}
+
+function auditEventKey(ev) {
+  const det = (ev && ev.detail && typeof ev.detail === "object") ? ev.detail : {};
+  const evKind = ev.event || ev.path || "";
+  const firstFile = Array.isArray(det.files) && det.files.length
+    ? (typeof det.files[0] === "string" ? det.files[0] : (det.files[0] && det.files[0].path ? det.files[0].path : ""))
+    : "";
+  const evRef = det.path || det.cmd || det.command || det.pattern || firstFile || det.name || det.preset_id || det.job_id || det.proc_id || det.cp_id || "";
+  return String(ev.ts || "") + "|" + String(evKind) + "|" + String(evRef);
+}
+
+function renderOverview(d) {
+  const L = tr();
+  const profile = effectiveProfile(d);
+  const paused = !!d.writes_paused && !d.read_only;
+  const ro = !!d.read_only || profile === "readonly";
+
+  const heroCard = document.getElementById("hero-card");
+  heroCard.classList.toggle("is-paused", paused);
+
+  const heroPill = document.getElementById("hero-pill");
+  const heroDot = document.getElementById("hero-dot");
+  const railDot = document.getElementById("rail-dot");
+  const modeObj = L.modes.find(x => x.id === profile);
+  heroPill.className = "pill " + (paused ? "danger" : (ro ? "warn" : ""));
+  heroDot.className = "dot " + (paused ? "paused" : (ro ? "ro" : ""));
+  railDot.className = isGatewayOffline ? "dot offline" : heroDot.className;
+
+  setText("hero-pill-text", paused ? L.statePaused : (modeObj ? modeObj.name : L.stateOnline));
+  setText("hero-heading", ro ? L.heroRO : (paused ? L.heroPaused : L.heroReady));
+  setText("hero-tools-pill", String(d.mcp_tools_count ?? 0) + " " + L.toolsUnit);
+  setText("ov-mcp-url", d.mcp_url || ("http://127.0.0.1:" + d.port + "/mcp"));
+  renderConnectSnippet();
+
+  const pauseBox = document.getElementById("pause-box");
+  const pauseSw = document.getElementById("pause-switch");
+  pauseBox.classList.toggle("active", paused);
+  pauseSw.setAttribute("aria-checked", String(paused));
+  pauseSw.disabled = ro;
+  setText("pause-sub", ro ? L.pauseSubRO : L.pauseSub);
+
+  const badgeOv = document.getElementById("nav-badge-overview");
+  badgeOv.hidden = !paused;
+
+  const modeSig = currentLang + "|" + profile;
+  if (modeSig !== lastSig.ovModes) {
+    lastSig.ovModes = modeSig;
+    document.getElementById("ov-mode-group").innerHTML = renderModeCardsHtml(profile, "switch-mode");
+  }
+
+  // Glance Tiles
+  const wsRaw = String(d.workspace_root || "-");
+  const wsTrimmed = wsRaw.replace(/[\\/]+$/, "");
+  const wsBase = (!wsTrimmed || /^[A-Za-z]:$/.test(wsTrimmed))
+    ? wsRaw
+    : (wsTrimmed.split(/[\\/]/).pop() || wsRaw);
+  const hub = normalizeHub(d);
+  const enabledHub = hub.servers.filter(s => s.enabled !== false).length;
+  const procs = Array.isArray(d.procs) ? d.procs : [];
+  const runningProcs = procs.filter(p => p.status === "running").length;
+  const jobs = Array.isArray(d.jobs) ? d.jobs : [];
+  const activeJobs = jobs.filter(j => j.status === "running" || j.status === "queued").length;
+
+  const glanceData = [
+    { view: "workspace", k: L.glanceWs, v: wsBase },
+    { view: "hub", k: L.glanceHub, v: L.glanceHubVal(enabledHub, hub.servers.length) },
+    { view: "runtime", k: L.glanceRt, v: L.glanceRtVal(runningProcs, activeJobs) }
+  ];
+  const gSig = currentLang + "|" + JSON.stringify(glanceData);
+  if (gSig !== lastSig.glance) {
+    lastSig.glance = gSig;
+    document.getElementById("ov-glance").innerHTML = glanceData.map(g =>
+      '<button type="button" class="glance-tile" data-action="jump-view" data-view="' + esc(g.view) + '">' +
+        '<div style="min-width:0"><div class="glance-k">' + esc(g.k) + '</div><div class="glance-v">' + esc(g.v) + '</div></div>' +
+        '<span class="fp-chev" aria-hidden="true">›</span>' +
+      '</button>'
+    ).join("");
+  }
+
+  // Tailscale identity auth: status pills + allowlisted nodes
+  const ident = (d.identity && typeof d.identity === "object") ? d.identity : {};
+  const identityOn = typeof d.identity_auth_enabled === "boolean" ? d.identity_auth_enabled : !!ident.identity_auth_enabled;
+  const oauthOn = typeof d.oauth_enabled === "boolean" ? d.oauth_enabled : !!ident.oauth_enabled;
+  const masterOn = typeof d.master_token_enabled === "boolean" ? d.master_token_enabled : !!ident.master_token_enabled;
+  const allowNodes = Array.isArray(d.allowlist_nodes)
+    ? d.allowlist_nodes
+    : (Array.isArray(ident.allowlist_nodes) ? ident.allowlist_nodes : []);
+  setText("identity-count-pill", allowNodes.length + " " + L.identityCountUnit);
+  const signingPill = document.getElementById("identity-signing-pill");
+  if (signingPill) {
+    signingPill.className = "pill " + (identityOn ? "ok" : "warn");
+    signingPill.textContent = identityOn ? L.identitySigningOn : L.identitySigningOff;
+  }
+  const oauthPill = document.getElementById("identity-oauth-pill");
+  if (oauthPill) {
+    oauthPill.hidden = !oauthOn;
+    oauthPill.className = "pill warn";
+    oauthPill.textContent = L.identityOauthFallback;
+  }
+  const masterPill = document.getElementById("identity-master-pill");
+  if (masterPill) {
+    masterPill.hidden = !masterOn;
+    masterPill.className = "pill warn";
+    masterPill.textContent = L.identityMasterFallback;
+  }
+  const idSig = currentLang + "|" + identityOn + "|" + oauthOn + "|" + masterOn + "|" + JSON.stringify(allowNodes);
+  if (idSig !== lastSig.identity) {
+    lastSig.identity = idSig;
+    const nodesEl = document.getElementById("identity-nodes-wrap");
+    if (nodesEl) {
+      if (!allowNodes.length) {
+        nodesEl.innerHTML = '<div class="empty">' + esc(L.emptyIdentity) + '</div>';
+      } else {
+        nodesEl.innerHTML =
+          '<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="identity-heading"><table class="resp-table"><thead><tr>' +
+            '<th>' + esc(L.thNode) + '</th>' +
+            '<th>' + esc(L.thNodeId) + '</th>' +
+            '<th>' + esc(L.thKeyFingerprint) + '</th>' +
+            '<th>' + esc(L.thActions) + '</th>' +
+          '</tr></thead><tbody>' +
+          allowNodes.map(n => {
+            const name = String(n.name || n.node || "");
+            const nodeId = String(n.node_id || "");
+            const pub = String(n.public_key || "");
+            const fingerprint = pub ? (pub.slice(0, 12) + "...") : "-";
+            return '<tr>' +
+              '<td><span class="identity-node-line">' + esc(name) + '</span></td>' +
+              '<td class="mono" data-label="' + esc(L.thNodeId) + '">' + esc(nodeId || "-") + '</td>' +
+              '<td class="mono" data-label="' + esc(L.thKeyFingerprint) + '" title="' + esc(pub) + '">' + esc(fingerprint) + '</td>' +
+              '<td data-label="' + esc(L.thActions) + '">' +
+                '<button type="button" class="btn btn-danger btn-xs" data-action="identity-remove" data-node="' + esc(name) + '">' + esc(L.identityRemoveBtn) + '</button>' +
+              '</td>' +
+            '</tr>';
+          }).join("") +
+          '</tbody></table></div>';
+      }
+    }
+  }
+}
+
+function renderWorkspace(d) {
+  const L = tr();
+  setText("ws-root-val", d.workspace_root || "-");
+  setText("ws-engine-pill", (d.search_engine || "auto"));
+
+  const broadOn = !!d.allow_broad_roots;
+  const broadSw = document.getElementById("ws-broad-switch");
+  if (broadSw) broadSw.setAttribute("aria-checked", String(broadOn));
+  const broadBar = document.getElementById("ws-broad-bar");
+  if (broadBar) broadBar.hidden = !broadOn;
+
+  // Opt-In Desktop Handoff & Clipboard Read
+  const isRO = !!d.read_only || effectiveProfile(d) === "readonly";
+  const desktopOn = !!d.allow_desktop_handoff;
+  const clipReadOn = desktopOn && !!d.allow_clipboard_read;
+  const deskSw = document.getElementById("ws-desktop-switch");
+  if (deskSw) deskSw.setAttribute("aria-checked", String(desktopOn));
+  const deskBadge = document.getElementById("ws-desktop-badge");
+  if (deskBadge) {
+    if (desktopOn && isRO) {
+      deskBadge.className = "pill warn";
+      deskBadge.textContent = L.wsDesktopBadgeRO;
+    } else if (desktopOn) {
+      deskBadge.className = "pill ok";
+      deskBadge.textContent = L.wsDesktopBadgeOn;
+    } else {
+      deskBadge.className = "pill";
+      deskBadge.textContent = L.wsDesktopBadgeOff;
+    }
+  }
+  const clipSw = document.getElementById("ws-clip-read-switch");
+  const clipRow = document.getElementById("ws-clip-read-row");
+  if (clipSw) {
+    clipSw.setAttribute("aria-checked", String(clipReadOn));
+    clipSw.disabled = !desktopOn;
+  }
+  if (clipRow) clipRow.classList.toggle("is-muted-row", !desktopOn);
+
+  // Opt-In Image Vision Fallback
+  const vProv = String(d.vision_provider || "off").toLowerCase();
+  const vBadge = document.getElementById("ws-vision-badge");
+  const vMeta = document.getElementById("ws-vision-meta");
+  if (vBadge) {
+    if (vProv === "gemini") {
+      vBadge.className = "pill ok";
+      vBadge.textContent = L.wsVisionBadgeGemini;
+    } else if (vProv === "openai") {
+      vBadge.className = "pill ok";
+      vBadge.textContent = L.wsVisionBadgeOpenAI;
+    } else if (vProv === "ocr") {
+      vBadge.className = "pill ok";
+      vBadge.textContent = L.wsVisionBadgeOcr;
+    } else {
+      vBadge.className = "pill";
+      vBadge.textContent = L.wsVisionBadgeOff;
+    }
+  }
+  if (vMeta) {
+    if (vProv === "off") {
+      vMeta.hidden = true;
+      vMeta.textContent = "";
+    } else {
+      const parts = [];
+      if (d.vision_model) parts.push(d.vision_model);
+      else if (vProv === "gemini") parts.push("gemini-2.5-flash");
+      if (d.vision_base_url) parts.push(d.vision_base_url);
+      if (d.vision_has_api_key) parts.push(L.wsVisionMetaKeySaved);
+      parts.push(d.vision_auto !== false ? L.wsVisionMetaAuto : L.wsVisionMetaManual);
+      vMeta.textContent = parts.join(" · ");
+      vMeta.hidden = false;
+    }
+  }
+
+  // Quota & Token Saver (Toolsets + Live Telemetry + Auto-Compact)
+  const tb = d.token_budget || {};
+  const disabledSet = new Set(Array.isArray(d.disabled_toolsets) ? d.disabled_toolsets : []);
+  const tokBadge = document.getElementById("ws-tok-badge");
+  const foldedTools = Number(tb.hub_catalog_folded_tools || 0);
+  const foldedTok = Number(tb.hub_catalog_folded_est_tokens || 0);
+  if (tokBadge) {
+    const estTok = Number(tb.schema_est_tokens || 0);
+    const savePerTurn = Number(tb.schema_saved_per_turn_tokens || 0);
+    tokBadge.textContent = "~" + fmtTok(estTok);
+    tokBadge.className = estTok <= 4000 ? "pill ok" : (estTok <= 7500 ? "pill" : "pill warn");
+    if (typeof L.wsTokBadgeTitle === "function") tokBadge.title = L.wsTokBadgeTitle(estTok, savePerTurn, foldedTools, foldedTok);
+  }
+  const tokStats = document.getElementById("ws-tok-stats");
+  const hubTok = Number(tb.hub_est_tokens || 0);
+  if (tokStats && typeof L.wsTokStats === "function") {
+    const statsObj = {
+      schema_tools_count: Number(tb.schema_tools_count || d.mcp_tools_count || 0),
+      native_est_tokens: Number(tb.native_est_tokens || 0),
+      hub_est_tokens: hubTok,
+      session_tool_calls: Number(tb.session_tool_calls || 0),
+      session_output_est_tokens: Number(tb.session_output_est_tokens || 0),
+      session_saved_est_tokens: Number(tb.session_saved_est_tokens || 0),
+      session_schema_saved_est_tokens: Number(tb.session_schema_saved_est_tokens || 0),
+      session_output_saved_est_tokens: Number(tb.session_output_saved_est_tokens || 0),
+      hub_catalog_folded_tools: foldedTools,
+      hub_catalog_folded_est_tokens: foldedTok
+    };
+    tokStats.textContent = L.wsTokStats(statsObj);
+    if (typeof L.wsTokStatsTitle === "function") tokStats.title = L.wsTokStatsTitle(statsObj);
+  }
+  const hubTip = document.getElementById("ws-tok-hub-tip");
+  const hubTipText = document.getElementById("ws-tok-hub-tip-text");
+  if (hubTip && hubTipText) {
+    if (hubTok > 1500 && typeof L.wsTokHubTip === "function") {
+      hubTipText.textContent = L.wsTokHubTip(hubTok, Math.max(0, hubTok - 200));
+      hubTip.hidden = false;
+      hubTip.style.display = "flex";
+    } else {
+      hubTip.hidden = true;
+      hubTip.style.display = "none";
+    }
+  }
+  const liteList = Array.isArray(tb.lite_disabled_toolsets)
+    ? tb.lite_disabled_toolsets
+    : ["collab", "memory", "procs", "checkpoints", "net", "office"];
+  const isFullPreset = disabledSet.size === 0;
+  const isLitePreset = liteList.length > 0 && liteList.every(x => disabledSet.has(x));
+  const fullBtn = document.getElementById("ws-tok-full-btn");
+  const liteBtn = document.getElementById("ws-tok-lite-btn");
+  if (fullBtn) fullBtn.className = isFullPreset ? "btn btn-sm btn-primary" : "btn btn-sm";
+  if (liteBtn) liteBtn.className = isLitePreset ? "btn btn-sm btn-primary" : "btn btn-sm";
+  const tsPill = document.getElementById("ws-toolsets-summary-pill");
+  if (tsPill) {
+    if (disabledSet.size === 0) {
+      tsPill.className = "pill";
+      tsPill.textContent = L.wsToolsetsAllOn;
+    } else {
+      tsPill.className = "pill ok";
+      tsPill.textContent = typeof L.wsToolsetsHiddenCnt === "function" ? L.wsToolsetsHiddenCnt(disabledSet.size) : String(disabledSet.size);
+    }
+  }
+  const tsWrap = document.getElementById("ws-toolsets-wrap");
+  if (tsWrap) {
+    const costs = tb.toolset_costs || {};
+    const order = ["collab", "memory", "procs", "checkpoints", "net", "office"];
+    const tsSig = currentLang + "|" + JSON.stringify(Array.from(disabledSet).sort()) + "|" + JSON.stringify(costs);
+    if (tsSig !== lastSig.toolsets) {
+      lastSig.toolsets = tsSig;
+      tsWrap.innerHTML = order.map(ts => {
+        const enabled = !disabledSet.has(ts);
+        const c = costs[ts] || {};
+        const tok = Number(c.est_tokens || 0);
+        const lbl = (L.wsToolsetLabels && L.wsToolsetLabels[ts]) || ts;
+        const cls = enabled ? "btn btn-sm btn-primary" : "btn btn-sm";
+        const mark = enabled ? "✓ " : "○ ";
+        return '<button type="button" class="' + cls + '" data-action="toggle-toolset" data-ts="' + esc(ts) + '" aria-pressed="' + String(enabled) + '">' +
+          esc(mark + lbl) + ' <span class="mono" style="opacity:.82;margin-left:4px">~' + esc(fmtTok(tok)) + '</span>' +
+        '</button>';
+      }).join("");
+    }
+  }
+  const acOn = !!d.auto_compact_large_outputs;
+  const acSw = document.getElementById("ws-autocompact-switch");
+  if (acSw) acSw.setAttribute("aria-checked", String(acOn));
+  const acBadge = document.getElementById("ws-autocompact-badge");
+  if (acBadge) {
+    acBadge.className = acOn ? "pill ok" : "pill";
+    acBadge.textContent = acOn ? L.wsAutoCompactOn : L.wsAutoCompactOff;
+  }
+
+  const mounts = normalizeMounts(d);
+  const bWs = document.getElementById("nav-badge-workspace");
+  bWs.hidden = mounts.length === 0;
+  bWs.textContent = String(mounts.length);
+
+  const mSig = currentLang + "|" + JSON.stringify(mounts);
+  if (mSig !== lastSig.mounts) {
+    lastSig.mounts = mSig;
+    document.getElementById("mounts-wrap").innerHTML = mounts.length
+      ? '<div class="mount-list">' + mounts.map(m => {
+          const isRo = m.mode === "ro";
+          return '<div class="mount-row">' +
+            '<div class="mount-info">' +
+              '<span class="mount-alias">@' + esc(m.alias) + '</span>' +
+              '<span class="mount-path">' + esc(m.path) + '</span>' +
+            '</div>' +
+            '<div class="mount-acts">' +
+              '<button type="button" class="ro-btn" aria-pressed="' + String(isRo) + '" data-action="toggle-mount-mode" data-alias="' + esc(m.alias) + '">' +
+                esc(isRo ? L.wsModeRO : L.wsModeRW) +
+              '</button>' +
+              '<button type="button" class="btn btn-ghost btn-xs" data-action="remove-mount" data-alias="' + esc(m.alias) + '">' + esc(L.wsRemove) + '</button>' +
+            '</div>' +
+          '</div>';
+        }).join("") + '</div>'
+      : '<div class="empty">' + esc(L.wsEmptyMounts) + '</div>';
+  }
+}
+
+// MCP Hub 1-Click Presets
+async function loadHubPresets(manual) {
+  hubPresetsLoading = true;
+  hubPresetsError = "";
+  lastSig.hubPresets = "";
+  renderHubPresets();
+  try {
+    const r = await fetch("/_local/api/hub/presets", { cache: "no-store" });
+    let data = {};
+    try { data = await r.json(); } catch (e) {}
+    if (!r.ok || data.ok === false) {
+      throw new Error(data.error || ("HTTP " + r.status));
+    }
+    hubPresets = Array.isArray(data.presets) ? data.presets : [];
+    if (manual) showToast(tr().toastPresetsRefreshed);
+  } catch (e) {
+    hubPresetsError = (e && e.message) ? e.message : tr().hubPresetsUnavailable;
+    if (manual) showToast(tr().toastErr(hubPresetsError));
+  } finally {
+    hubPresetsLoading = false;
+    lastSig.hubPresets = "";
+    renderHubPresets();
+  }
+}
+
+function renderHubPresets() {
+  const grid = document.getElementById("hub-presets-grid");
+  if (!grid) return;
+  const L = tr();
+  const existingNames = new Set(
+    (latestData ? normalizeHub(latestData).servers : []).map(s => String(s.name || ""))
+  );
+  const sig = currentLang + "|" + String(hubPresetsLoading) + "|" + hubPresetsError + "|" +
+    Array.from(addingPresets).sort().join(",") + "|" +
+    Array.from(existingNames).sort().join(",") + "|" +
+    JSON.stringify(hubPresets || []);
+  if (sig === lastSig.hubPresets) return;
+  lastSig.hubPresets = sig;
+
+  if (hubPresetsLoading && !hubPresets) {
+    grid.innerHTML = '<div class="preset-empty">' + esc(L.hubPresetsLoading) + '</div>';
+    return;
+  }
+  if (hubPresetsError && (!hubPresets || !hubPresets.length)) {
+    grid.innerHTML = '<div class="preset-empty">' + esc(hubPresetsError) + '</div>';
+    return;
+  }
+  if (!Array.isArray(hubPresets) || !hubPresets.length) {
+    grid.innerHTML = '<div class="preset-empty">' + esc(L.hubPresetsLoading) + '</div>';
+    return;
+  }
+
+  const metaMap = L.hubPresetMeta || {};
+  grid.innerHTML = hubPresets.map(p => {
+    const pid = String(p.id || "");
+    const m = metaMap[pid] || {};
+    const label = m.label || p.label || pid;
+    const desc = m.desc || p.description || "";
+    const isAdded = !!p.already_added || existingNames.has(String(p.name || pid));
+    const isAdding = addingPresets.has(pid);
+    const hasCdp = !!p.detected_cdp;
+    const hasCli = !!p.detected_binary;
+    const modeLbl = (p.mode === "direct") ? L.hubDirect : L.hubCatalog;
+    const modeTitle = (p.mode === "direct") ? L.hubDirectTitle : L.hubCatalogTitle;
+    const badgeHtml = hasCdp
+      ? '<span class="preset-badge-cdp">' + esc(L.hubPresetCdpBadge) + '</span>'
+      : (hasCli ? '<span class="preset-badge-cdp">' + esc(L.hubPresetCliBadge) + '</span>' : '');
+    const footTag = p.available === false
+      ? '<span class="meta-tag err" title="' + esc(L.hubPresetNoNpx) + '">' + esc(L.hubPresetNoNpx) + '</span>'
+      : '<span class="meta-tag" title="' + esc(modeTitle) + '">' + esc(modeLbl) + '</span>';
+
+    const btnHtml = isAdded
+      ? '<button type="button" class="btn btn-xs" disabled>' + esc(L.hubPresetAdded) + '</button>'
+      : '<button type="button" class="btn btn-primary btn-xs" data-action="hub-add-preset" data-preset-id="' + esc(pid) + '"' + (isAdding ? ' disabled' : '') + '>' +
+          esc(isAdding ? L.hubPresetAdding : L.hubPresetAdd) +
+        '</button>';
+
+    return '<article class="preset-card">' +
+      '<div>' +
+        '<div class="preset-top">' +
+          '<span class="preset-name">' + esc(label) + '</span>' +
+          badgeHtml +
+        '</div>' +
+        '<p class="preset-desc">' + esc(desc) + '</p>' +
+      '</div>' +
+      '<div class="preset-foot">' +
+        footTag +
+        btnHtml +
+      '</div>' +
+    '</article>';
+  }).join("");
+}
+
+function renderHub(d) {
+  const L = tr();
+  const hub = normalizeHub(d);
+  const servers = hub.servers;
+  const enabledCnt = servers.filter(s => s.enabled !== false).length;
+  const directTools = servers.reduce((acc, s) => acc + ((s.enabled !== false && (s.mode || "direct") === "direct") ? (s.tool_count ?? (s.cached_tools || []).length) : 0), 0);
+
+  const bHub = document.getElementById("nav-badge-hub");
+  bHub.hidden = servers.length === 0;
+  bHub.textContent = String(enabledCnt);
+
+  renderHubPresets();
+
+  const tb = d.token_budget || {};
+  const hubTok = Number(tb.hub_est_tokens || 0);
+  const hSig = currentLang + "|" + hubTok + "|" + JSON.stringify(hub);
+  if (hSig === lastSig.hub) return;
+  lastSig.hub = hSig;
+
+  const sumEl = document.getElementById("hub-summary-bar");
+  const totalExposed = typeof d.mcp_tools_count === "number" ? d.mcp_tools_count : (directTools + (servers.some(s => s.enabled !== false && s.mode === "catalog") ? 2 : 0));
+  const warnHeavy = directTools > 10 || hubTok > 2500;
+  sumEl.innerHTML = servers.length
+    ? '<div class="hub-stats">' +
+        '<span class="mono">' + esc(L.hubSummary(enabledCnt, servers.length, totalExposed, hub.total_bridged_tools, hubTok)) + '</span>' +
+        (warnHeavy ? '<span class="pill warn">' + esc(L.hubTooManyWarn(hubTok)) + '</span>' : '') +
+      '</div>' +
+      '<div class="hub-batch-acts">' +
+        '<button type="button" class="btn ' + (warnHeavy ? 'btn-primary' : '') + ' btn-xs" data-action="hub-batch" data-batch="optimize_smart" title="' + esc(L.hubOptimizeTitle) + '">' + esc(L.hubOptimizeBtn) + '</button>' +
+        '<button type="button" class="btn btn-xs" data-action="hub-batch" data-batch="all_catalog" title="' + esc(L.hubAllCatalogTitle) + '">' + esc(L.hubAllCatalogBtn) + '</button>' +
+        '<button type="button" class="btn btn-xs" data-action="hub-batch" data-batch="refresh_all" title="' + esc(L.hubRefreshAllTitle) + '">' + esc(L.hubRefreshAllBtn) + '</button>' +
+      '</div>'
+    : "";
+
+  const wrap = document.getElementById("hub-wrap");
+  if (!servers.length) {
+    wrap.innerHTML = '<div class="panel"><div class="empty">' + esc(L.hubEmpty) + '</div></div>';
+    return;
+  }
+
+  wrap.innerHTML = '<div class="hub-list">' + servers.map(s => {
+    const enabled = s.enabled !== false;
+    const mode = (s.mode === "catalog") ? "catalog" : "direct";
+    const isRo = !!s.read_only;
+    const tools = Array.isArray(s.cached_tools) ? s.cached_tools : [];
+    const tCount = s.tool_count ?? tools.length;
+    const st = !enabled ? "stopped" : (s.last_error || s.status === "error" || s.status === "circuit_open" ? "error" : (s.status === "running" ? "running" : "idle"));
+    const stText = st === "running" ? L.hubStRunning : (st === "error" ? L.hubStError : (st === "stopped" ? L.hubStStopped : L.hubStIdle));
+    const stCls = st === "running" ? "ok" : (st === "error" ? "danger" : "idle");
+    const cmdLine = [s.command || "", ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(" ");
+    const envKeys = Array.isArray(s.env_keys) ? s.env_keys : [];
+    const lastErr = String(s.last_error || "").trim();
+    const stderrTail = String(s.stderr_tail || "").trim();
+    const isErr = st === "error" || !!lastErr;
+    const errHeadline = lastErr || (isErr ? stderrTail.split("\n")[0] : "");
+    const errDetail = [lastErr, stderrTail].filter(Boolean).join("\n").trim();
+
+    return '<article class="hub-row' + (enabled ? '' : ' is-disabled') + '">' +
+      '<div class="hub-row-main">' +
+        '<div class="hub-row-id">' +
+          '<span class="dot ' + stCls + '" aria-hidden="true"></span>' +
+          '<span class="hub-srv-name">' + esc(s.name) + '</span>' +
+          '<span class="meta-tag' + (st === "error" ? ' err' : (st === "running" ? ' ok' : '')) + '">' + esc(stText) + '</span>' +
+          ((enabled && mode === "direct" && tCount > 5)
+            ? '<span class="meta-tag warn" title="' + esc(L.hubCatalogRecTitle) + '">' + esc(tCount) + ' ' + esc(L.toolsUnit) + ' · ' + esc(L.hubCatalogRec) + '</span>'
+            : '<span class="meta-tag">' + esc(tCount) + ' ' + esc(L.toolsUnit) + '</span>') +
+          (isRo ? '<span class="meta-tag" title="' + esc(L.hubRoTagTitle) + '">' + esc(L.hubRO) + '</span>' : '') +
+        '</div>' +
+        '<div class="hub-row-acts">' +
+          '<div class="seg" role="group">' +
+            '<button type="button" aria-pressed="' + String(mode === "direct") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="direct" title="' + esc(L.hubDirectTitle) + '">' + esc(L.hubDirect) + '</button>' +
+            '<button type="button" aria-pressed="' + String(mode === "catalog") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="catalog" title="' + esc(L.hubCatalogTitle) + '">' + esc(L.hubCatalog) + '</button>' +
+          '</div>' +
+          '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-refresh" data-name="' + esc(s.name) + '">' + esc(L.hubRefresh) + '</button>' +
+          '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-delete" data-name="' + esc(s.name) + '">' + esc(L.hubDelete) + '</button>' +
+          '<button type="button" class="switch sm" role="switch" aria-checked="' + String(enabled) + '" aria-label="' + esc(s.name) + '" data-action="hub-toggle-enable" data-name="' + esc(s.name) + '" data-next="' + String(!enabled) + '"></button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="hub-row-sub">' +
+        '<span class="hub-cmd" title="' + esc(cmdLine) + '">' + esc(cmdLine || "-") + '</span>' +
+        (envKeys.length ? '<span class="hub-env-inline">ENV: ' + esc(envKeys.join(", ")) + '</span>' : '') +
+        (tools.length ? '<details class="raw-details"><summary>' + esc(L.hubToolsDrawer(tools.length)) + '</summary><div class="chip-row" style="margin-top:6px">' + tools.slice(0, 40).map(t => '<span class="chip">' + esc(typeof t === "string" ? t : (t.name || "")) + '</span>').join("") + '</div></details>' : '') +
+        (!isErr && stderrTail ? '<details class="raw-details"><summary>' + esc(L.hubLogDrawer) + '</summary><pre>' + esc(stderrTail) + '</pre></details>' : '') +
+      '</div>' +
+      (isErr && errDetail ? '<div class="hub-err-line">' + esc(errHeadline.slice(0, 200)) + '</div><div style="padding-left:15px"><details class="raw-details"><summary style="color:var(--danger-text)">' + esc(L.hubErrDrawer) + '</summary><pre>' + esc(errDetail) + '</pre></details></div>' : '') +
+    '</article>';
+  }).join("") + '</div>';
+}
+
+function renderRuntime(d) {
+  const L = tr();
+  const procs = Array.isArray(d.procs) ? d.procs : [];
+  const jobs = Array.isArray(d.jobs) ? d.jobs : [];
+  const runningProcs = procs.filter(p => p.status === "running").length;
+  const activeJobs = jobs.filter(j => j.status === "running" || j.status === "queued").length;
+
+  // Prune tracked state against current snapshot to keep long-open tabs bounded
+  pruneMapTo(procDrafts, new Set(procs.map(p => String(p.proc_id || p.id || "")).filter(Boolean)), MAX_PROC_DRAFTS);
+  pruneSetTo(openJobIds, new Set(jobs.map(j => String(j.job_id || "")).filter(Boolean)), MAX_OPEN_JOBS);
+
+  const bRt = document.getElementById("nav-badge-runtime");
+  const totalActive = runningProcs + activeJobs;
+  bRt.hidden = totalActive === 0;
+  bRt.textContent = String(totalActive);
+
+  setText("procs-count-pill", procs.length + " " + L.procsUnit);
+  setText("jobs-count-pill", jobs.length + " " + L.jobsUnit);
+
+  // Keyed reconciliation for procs so stdin input focus & drafts survive 2s polls
+  const pWrap = document.getElementById("procs-wrap");
+  const structSig = currentLang + "|" + procs.map(p => (p.proc_id || p.id) + ":" + p.status + ":" + (p.exit_code ?? "")).join(",");
+  if (structSig !== lastSig.procsList) {
+    lastSig.procsList = structSig;
+    if (!procs.length) {
+      pWrap.innerHTML = '<div class="empty">' + esc(L.procsEmpty) + '</div>';
+    } else {
+      pWrap.innerHTML = procs.map(p => {
+        const pidId = String(p.proc_id || p.id || "");
+        const running = p.status === "running";
+        const cmdStr = Array.isArray(p.command) ? p.command.join(" ") : String(p.command || p.label || pidId);
+        const cwdStr = String(p.display_cwd || p.cwd || ".");
+        const stCls = running ? "info" : (p.status === "exited" && p.exit_code === 0 ? "ok" : "warn");
+        const stTxt = running ? L.procRunning : (p.status === "stopped" ? L.procStopped : (L.procExited + (p.exit_code !== null && p.exit_code !== undefined ? " (" + p.exit_code + ")" : "")));
+        const draft = procDrafts.get(pidId) || "";
+        return '<div class="proc-card" data-proc-card="' + esc(pidId) + '">' +
+          '<div class="proc-head">' +
+            '<div class="proc-meta">' +
+              '<span class="pill ' + stCls + '">' + esc(stTxt) + '</span>' +
+              (p.pid ? '<span class="pill mono">PID ' + esc(p.pid) + '</span>' : '') +
+              '<span class="pill mono">' + esc(cwdStr) + '</span>' +
+            '</div>' +
+            (running ? '<div class="view-actions">' +
+              '<button type="button" class="btn btn-xs" data-action="proc-ctrlc" data-id="' + esc(pidId) + '">' + esc(L.procCtrlC) + '</button>' +
+              '<button type="button" class="btn btn-danger btn-xs" data-action="proc-stop" data-id="' + esc(pidId) + '">' + esc(L.procStop) + '</button>' +
+            '</div>' : '') +
+          '</div>' +
+          '<div class="proc-cmd">' + esc(cmdStr) + '</div>' +
+          '<pre class="terminal-pre" data-proc-pre="' + esc(pidId) + '">' + esc(p.tail ?? p.output ?? "") + '</pre>' +
+          (running ? '<form class="stdin-form" data-proc-form="' + esc(pidId) + '">' +
+            '<input type="text" class="input mono full" data-proc-input="' + esc(pidId) + '" value="' + esc(draft) + '" placeholder="' + esc(L.procStdinPh) + '">' +
+            '<button type="submit" class="btn btn-primary btn-sm">' + esc(L.procSend) + '</button>' +
+          '</form>' : '') +
+        '</div>';
+      }).join("");
+    }
+  } else {
+    // Update output tails in place without touching focused stdin input
+    procs.forEach(p => {
+      const pidId = String(p.proc_id || p.id || "");
+      const pre = pWrap.querySelector('[data-proc-pre="' + CSS.escape(pidId) + '"]');
+      if (!pre) return;
+      const nextText = String(p.tail ?? p.output ?? "");
+      if (pre.textContent !== nextText) {
+        const atBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 32;
+        pre.textContent = nextText;
+        if (atBottom) pre.scrollTop = pre.scrollHeight;
+      }
+    });
+  }
+
+  // Collapsible Jobs
+  const jSig = currentLang + "|" + JSON.stringify(jobs);
+  if (jSig !== lastSig.jobs) {
+    lastSig.jobs = jSig;
+    const jWrap = document.getElementById("jobs-wrap");
+    if (!jobs.length) {
+      jWrap.innerHTML = '<div class="empty">' + esc(L.jobsEmpty) + '</div>';
+    } else {
+      jWrap.innerHTML = jobs.map(j => {
+        const jid = String(j.job_id || "");
+        const openAttr = openJobIds.has(jid) ? " open" : "";
+        const active = j.status === "running" || j.status === "queued";
+        const out = [j.stdout, j.stderr, j.error].filter(Boolean).join("\n--- stderr ---\n").slice(-1600);
+        return '<details class="job-item" data-job-id="' + esc(jid) + '"' + openAttr + '>' +
+          '<summary>' +
+            '<div class="job-sum-left">' +
+              statusPillHtml(j.status, j.exit_code) +
+              '<span class="pill mono">' + esc(j.tool || "-") + '</span>' +
+              '<span class="mono" style="font-size:0.78rem;color:var(--muted)">' + esc(jid.slice(0, 12)) + '</span>' +
+              (j.cwd ? '<span class="mono" style="font-size:0.76rem;color:var(--muted)">' + esc(j.cwd) + '</span>' : '') +
+            '</div>' +
+            '<div class="job-sum-right">' +
+              '<span class="mono" style="font-size:0.77rem;color:var(--muted)">' + esc(fmtTime(j.started_at || j.created_at)) + '</span>' +
+              '<button type="button" class="btn btn-xs" data-action="job-log" data-id="' + esc(jid) + '">' + esc(L.jobLogBtn) + '</button>' +
+              (active ? '<button type="button" class="btn btn-danger btn-xs" data-action="cancel-job" data-id="' + esc(jid) + '">' + esc(L.cancelJob) + '</button>' : '') +
+            '</div>' +
+          '</summary>' +
+          '<div class="job-body">' +
+            (out ? '<pre class="terminal-pre">' + esc(out) + '</pre>' : '<span style="font-size:0.8rem;color:var(--muted)">' + esc(L.none) + '</span>') +
+          '</div>' +
+        '</details>';
+      }).join("");
+    }
+  }
+}
+
+function renderCheckpoints(d) {
+  const L = tr();
+  const cps = Array.isArray(d.checkpoints) ? d.checkpoints : [];
+  setText("cp-count-pill", cps.length + " " + L.cpUnit);
+  const bAct = document.getElementById("nav-badge-activity");
+  bAct.hidden = cps.length === 0;
+  bAct.textContent = String(cps.length);
+
+  const sig = currentLang + "|" + JSON.stringify(cps);
+  if (sig === lastSig.checkpoints) return;
+  lastSig.checkpoints = sig;
+
+  const wrap = document.getElementById("cp-wrap");
+  if (!cps.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(L.cpEmpty) + '</div>';
+    return;
+  }
+  wrap.innerHTML = cps.map(cp => {
+    const id = String(cp.cp_id || cp.id || "");
+    const files = Array.isArray(cp.files) ? cp.files.map(f => typeof f === "string" ? f : (f.path || f.rel_path || "")) : [];
+    const shown = files.slice(0, 4);
+    const more = files.length - shown.length;
+    return '<div class="cp-item">' +
+      '<div class="cp-main">' +
+        '<div class="cp-top">' +
+          '<span class="mono" style="font-size:0.78rem;color:var(--muted)">' + esc(fmtDateTime(cp.created_at || cp.ts)) + '</span>' +
+          '<span class="cp-title">' + esc(cp.summary || humanizeCheckpointAction(cp.action)) + '</span>' +
+          (cp.restored ? '<span class="pill ok">' + esc(L.cpRestoredTag) + '</span>' : '') +
+        '</div>' +
+        (shown.length ? '<div class="chip-row">' + shown.map(f => '<span class="chip">' + esc(f) + '</span>').join("") + (more > 0 ? '<span class="chip">+' + more + '</span>' : '') + '</div>' : '') +
+      '</div>' +
+      '<div class="cp-acts">' +
+        '<button type="button" class="btn btn-sm" data-action="cp-diff" data-id="' + esc(id) + '">' + esc(L.cpDiffBtn) + '</button>' +
+        '<button type="button" class="btn btn-danger btn-sm" data-action="cp-restore" data-id="' + esc(id) + '">' + esc(L.cpRestoreBtn) + '</button>' +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+
+function renderAuditOnly() {
+  if (!latestData) return;
+  const L = tr();
+  const q = (document.getElementById("audit-search").value || "").trim().toLowerCase();
+  const mutPaths = [
+    "/v1/files/patch", "/v1/files/write", "/v1/files/move", "/v1/files/delete",
+    "/v1/shell", "/v1/exec", "/v1/procs", "/v1/desktop/handoff", "/jobs", "/v1/retro/write",
+    "/_local/api/pause", "/_local/api/config", "/_local/api/runtime-url",
+    "/_local/api/allowlist",
+    "/_local/api/memory", "/_local/api/collab",
+    "/_local/api/checkpoints", "/_local/api/hub", "/_local/api/procs"
+  ];
+  const all = Array.isArray(latestData.audit) ? latestData.audit : [];
+
+  // Compute stable keys for all current audit events and prune stale open keys
+  const allSeen = new Map();
+  const allKeys = new Set();
+  const keyedAll = all.map(a => {
+    const base = auditEventKey(a);
+    const dup = allSeen.get(base) || 0;
+    allSeen.set(base, dup + 1);
+    const evKey = dup > 0 ? (base + "#" + dup) : base;
+    allKeys.add(evKey);
+    return { a, evKey };
+  });
+  pruneSetTo(openAuditKeys, allKeys, MAX_OPEN_AUDIT);
+
+  const list = keyedAll.filter(({ a }) => {
+    const p = String(a.path || "");
+    const st = Number(a.status) || 0;
+    const summary = humanizeAuditEvent(a);
+    if (auditFilter === "err" && st < 400) return false;
+    if (auditFilter === "mut" && !mutPaths.some(mp => p.startsWith(mp))) return false;
+    if (q) {
+      const hay = (String(a.ts || "") + " " + st + " " + (a.method || "") + " " + p + " " + summary + " " + JSON.stringify(a.detail || {})).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const wrap = document.getElementById("audit-wrap");
+  const sig = currentLang + "|" + auditFilter + "|" + q + "|" + JSON.stringify(list);
+  if (sig === lastSig.audit) return;
+  lastSig.audit = sig;
+
+  const prevBox = wrap.querySelector(".table-wrapper");
+  const prevTop = prevBox ? prevBox.scrollTop : 0;
+  if (!list.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(L.emptyAudit) + '</div>';
+    return;
+  }
+
+  wrap.innerHTML =
+    '<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="audit-title">' +
+    '<table class="resp-table"><thead><tr>' +
+      '<th>' + esc(L.thTime) + '</th>' +
+      '<th>' + esc(L.thCode) + '</th>' +
+      '<th>' + esc(L.thSummary) + '</th>' +
+    '</tr></thead><tbody>' +
+    list.map(({ a, evKey }) => {
+      const openAttr = openAuditKeys.has(evKey) ? " open" : "";
+      const summary = humanizeAuditEvent(a);
+      const rawObj = { method: a.method, path: a.path, status: a.status, detail: a.detail || {} };
+      return '<tr>' +
+        '<th class="mono" style="white-space:nowrap">' + esc(fmtTime(a.ts)) + '</th>' +
+        '<td data-label="' + esc(L.thCode) + '">' + httpStatusPill(a.status) + '</td>' +
+        '<td class="stack-val" data-label="' + esc(L.thSummary) + '">' +
+          '<div style="font-weight:500">' + esc(summary) + '</div>' +
+          '<details class="raw-details" data-audit-key="' + esc(evKey) + '"' + openAttr + '>' +
+            '<summary>' + esc(L.rawDetails) + '</summary>' +
+            '<pre>' + esc(JSON.stringify(rawObj, null, 2)) + '</pre>' +
+          '</details>' +
+        '</td>' +
+      '</tr>';
+    }).join("") +
+    '</tbody></table></div>';
+
+  const nextBox = wrap.querySelector(".table-wrapper");
+  if (nextBox && prevTop > 0) nextBox.scrollTop = prevTop;
+}
+
+function render(d) {
+  latestData = d;
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.7";
+  const fullVer = "v" + (d.version || fallbackVer);
+  const shortVer = fullVer.split("-")[0];
+  const verEl = document.getElementById("rail-ver");
+  if (verEl) {
+    verEl.textContent = shortVer;
+    verEl.title = fullVer;
+  }
+  setText("rail-port", "127.0.0.1:" + (d.port || ""));
+  setText("rail-sync", fmtTime(Date.now() / 1000));
+  syncVisibleView();
+
+  if (d.setup_required) {
+    renderOnboardingModes();
+    const obIn = document.getElementById("ob-ws-input");
+    if (obIn && !obIn.value && d.workspace_root) obIn.value = d.workspace_root;
+    return;
+  }
+
+  renderOverview(d);
+  renderWorkspace(d);
+  renderHub(d);
+  renderMemorySummary(d);
+  renderRuntime(d);
+  renderCheckpoints(d);
+  renderAuditOnly();
+}
+
+async function refresh(manual) {
+  try {
+    const r = await fetch("/_local/api/overview", { cache: "no-store" });
+    if (!r.ok) {
+      throw new Error("HTTP " + r.status);
+    }
+    let data;
+    try {
+      data = await r.json();
+    } catch (parseErr) {
+      throw new Error("Invalid JSON response");
+    }
+    consecutiveFetchFailures = 0;
+    setConnectionState(false);
+    render(data);
+    if (manual) {
+      showToast(tr().toastRefreshed);
+      if (currentView === "hub") loadHubPresets(false);
+      if (currentView === "memory") {
+        if (memorySubTab === "memory" && !memLoading) loadMemory(false);
+        else if (memorySubTab === "board" && !collabLoading) loadCollab(false);
+      }
+    }
+  } catch (e) {
+    consecutiveFetchFailures += 1;
+    if (consecutiveFetchFailures >= 2 || manual) {
+      setConnectionState(true);
+    }
+    if (manual) {
+      showToast(tr().toastRefreshErr((e && e.message) ? e.message : "Network error"));
+    }
+  }
+}
+
+// Folder Picker Controller
+async function openFolderPicker(target, initialPath) {
+  folderTarget = target;
+  const L = tr();
+  setText("fp-title", target === "mount" ? L.fpTitleMount : (target === "hub-cwd" ? L.fpTitleCwd : L.fpTitleWs));
+  setDlgErr("fp-err", "");
+  document.getElementById("fp-filter-input").value = "";
+  openModal("folder-dialog");
+  const startPath = initialPath !== undefined
+    ? initialPath
+    : (target === "workspace" ? (latestData && latestData.workspace_root || "") : "");
+  await loadFolderPath(startPath);
+}
+
+async function loadFolderPath(pathStr) {
+  const L = tr();
+  setDlgErr("fp-err", "");
+  document.getElementById("fp-list").innerHTML = '<div class="empty">' + esc(L.fpLoading) + '</div>';
+  try {
+    const res = await apiPost("/_local/api/fs/browse", { path: pathStr || "" });
+    fpState = {
+      current: String(res.current || ""),
+      parent: String(res.parent || ""),
+      is_drives: !!res.is_drives,
+      dirs: Array.isArray(res.dirs) ? res.dirs : []
+    };
+    document.getElementById("fp-path-input").value = fpState.current;
+    setText("fp-up-btn", (!fpState.current || fpState.is_drives) ? L.fpDrives : L.fpUp);
+    document.getElementById("fp-up-btn").disabled = !!fpState.is_drives && !fpState.current;
+    document.getElementById("fp-select-btn").disabled = !!fpState.is_drives || !fpState.current;
+    setText("fp-selected-preview", fpState.is_drives ? L.fpPickDriveHint : fpState.current);
+    renderFolderList();
+  } catch (e) {
+    setDlgErr("fp-err", e.message);
+    document.getElementById("fp-list").innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+  }
+}
+
+function renderFolderList() {
+  const L = tr();
+  const q = (document.getElementById("fp-filter-input").value || "").trim().toLowerCase();
+  const dirs = fpState.dirs.filter(d => !q || String(d.name || "").toLowerCase().includes(q));
+  const box = document.getElementById("fp-list");
+  if (!dirs.length) {
+    box.innerHTML = '<div class="empty">' + esc(L.fpEmpty) + '</div>';
+    return;
+  }
+  box.innerHTML = dirs.map(d =>
+    '<button type="button" class="fp-item" data-action="fp-enter" data-path="' + esc(d.path) + '">' +
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>' +
+      '<span class="fp-item-name">' + esc(d.name) + '</span>' +
+      '<span class="fp-chev" aria-hidden="true">›</span>' +
+    '</button>'
+  ).join("");
+}
+
+async function selectCurrentFolder() {
+  const chosen = fpState.current;
+  if (!chosen || fpState.is_drives) return;
+  if (folderTarget === "workspace") {
+    try {
+      await apiPost("/_local/api/config", { workspace_root: chosen });
+      closeModal("folder-dialog");
+      showToast(tr().toastWsUpdated);
+      refresh(false);
+    } catch (e) { setDlgErr("fp-err", e.message); }
+  } else if (folderTarget === "onboarding") {
+    document.getElementById("ob-ws-input").value = chosen;
+    closeModal("folder-dialog");
+  } else if (folderTarget === "mount") {
+    document.getElementById("mdlg-path").value = chosen;
+    const aliasEl = document.getElementById("mdlg-alias");
+    if (!aliasEl.value.trim()) {
+      const base = chosen.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+      aliasEl.value = base.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 24);
+    }
+    closeModal("folder-dialog");
+  } else if (folderTarget === "hub-cwd") {
+    document.getElementById("ha-cwd").value = chosen;
+    closeModal("folder-dialog");
+  }
+}
+
+// Hub Discover Controller
+async function openHubDiscover() {
+  const L = tr();
+  setDlgErr("hd-err", "");
+  discoveredSources = [];
+  document.getElementById("hd-list").innerHTML = '<div class="empty">' + esc(L.hdScanning) + '</div>';
+  openModal("hub-discover-dialog");
+  try {
+    const res = await apiPost("/_local/api/hub/discover", {});
+    const list = Array.isArray(res) ? res : (res.sources || res.discovered || []);
+    discoveredSources = list.filter(g => g && Array.isArray(g.servers) && g.servers.length > 0);
+    if (!discoveredSources.length) {
+      document.getElementById("hd-list").innerHTML = '<div class="empty">' + esc(L.hdEmpty) + '</div>';
+      return;
+    }
+    document.getElementById("hd-list").innerHTML = discoveredSources.map((g, gi) =>
+      '<div class="disc-group">' +
+        '<div class="disc-source"><span>' + esc(g.source || "Local Client") + '</span><span class="mono" style="font-weight:400;color:var(--muted);font-size:0.74rem">' + esc(g.path || "") + '</span></div>' +
+        g.servers.map((s, si) => {
+          const added = !!s.already_added;
+          const cmdStr = [s.command || "", ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(" ");
+          const keys = Array.isArray(s.env_keys) ? s.env_keys : [];
+          return '<label class="disc-row">' +
+            '<input type="checkbox" data-disc-pick="' + gi + ':' + si + '"' + (added ? ' disabled' : ' checked') + ' style="margin-top:3px">' +
+            '<div class="disc-info">' +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong>' + esc(s.name) + '</strong>' +
+              (added ? '<span class="pill ok">' + esc(L.hdAlready) + '</span>' : '') + '</div>' +
+              '<div class="mono" style="font-size:0.75rem;color:var(--muted);word-break:break-all">' + esc(cmdStr) + '</div>' +
+              (keys.length ? '<div class="chip-row">' + keys.map(k => '<span class="chip">ENV: ' + esc(k) + '</span>').join("") + '</div>' : '') +
+            '</div>' +
+          '</label>';
+        }).join("") +
+      '</div>'
+    ).join("");
+  } catch (e) {
+    setDlgErr("hd-err", e.message);
+    document.getElementById("hd-list").innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+  }
+}
+
+async function doHubImport() {
+  setDlgErr("hd-err", "");
+  const picks = Array.from(document.querySelectorAll('[data-disc-pick]:checked:not(:disabled)'));
+  if (!picks.length) {
+    setDlgErr("hd-err", tr().hdNeedPick);
+    return;
+  }
+  const bySource = new Map();
+  picks.forEach(cb => {
+    const [gi, si] = cb.dataset.discPick.split(":").map(Number);
+    const g = discoveredSources[gi];
+    const s = g && g.servers && g.servers[si];
+    if (!g || !s) return;
+    if (!bySource.has(g.path)) bySource.set(g.path, []);
+    bySource.get(g.path).push(s.name);
+  });
+  let totalImported = 0;
+  try {
+    for (const [source_path, names] of bySource.entries()) {
+      await apiPost("/_local/api/hub/import", { source_path, names, mode: hdImportMode });
+      totalImported += names.length;
+    }
+    closeModal("hub-discover-dialog");
+    showToast(tr().toastHubImported(totalImported));
+    refresh(false);
+    loadHubPresets(false);
+    setTimeout(() => refresh(false), 3000);
+  } catch (e) {
+    setDlgErr("hd-err", e.message);
+  }
+}
+
+function parseSimpleArgs(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return [];
+  if (s.includes("\n")) return s.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  const out = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(s)) !== null) out.push(m[1] ?? m[2] ?? m[3]);
+  return out;
+}
+
+async function doHubUpsert() {
+  const L = tr();
+  setDlgErr("ha-err", "");
+  const mode = document.getElementById("ha-mode").value === "catalog" ? "catalog" : "direct";
+  const read_only = !!document.getElementById("ha-ro").checked;
+
+  let payload;
+  if (haTab === "form") {
+    const name = document.getElementById("ha-name").value.trim();
+    const command = document.getElementById("ha-cmd").value.trim();
+    if (!name || !command) { setDlgErr("ha-err", L.haNeedNameCmd); return; }
+    const args = parseSimpleArgs(document.getElementById("ha-args").value);
+    const cwd = document.getElementById("ha-cwd").value.trim();
+    const env = {};
+    document.getElementById("ha-env").value.split(/\r?\n/).forEach(line => {
+      const idx = line.indexOf("=");
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k) env[k] = v;
+      }
+    });
+    payload = { name, command, args, cwd, env, mode, read_only, enabled: true };
+  } else {
+    const rawJson = (document.getElementById("ha-json").value || "").trim();
+    if (!rawJson) { setDlgErr("ha-err", L.haBadJson); return; }
+    payload = { raw_json: rawJson, mode, read_only };
+  }
+
+  try {
+    await apiPost("/_local/api/hub/upsert", payload);
+    closeModal("hub-add-dialog");
+    showToast(L.toastHubUpdated);
+    refresh(false);
+    loadHubPresets(false);
+  } catch (e) {
+    setDlgErr("ha-err", e.message);
+  }
+}
+
+function renderDiffTextHtml(diffText) {
+  return String(diffText || "").split(/\r?\n/).map(line => {
+    let cls = "diff-line";
+    if (line.startsWith("+") && !line.startsWith("+++")) cls += " diff-add";
+    else if (line.startsWith("-") && !line.startsWith("---")) cls += " diff-del";
+    else if (line.startsWith("@@")) cls += " diff-hunk";
+    return '<div class="' + cls + '">' + esc(line || " ") + '</div>';
+  }).join("");
+}
+
+async function openCheckpointDiff(cpId) {
+  const L = tr();
+  activeDiffCpId = cpId;
+  setDlgErr("diff-err", "");
+  setText("diff-sub", cpId);
+  document.getElementById("diff-content").innerHTML = '<div style="color:var(--muted)">' + esc(L.diffLoading) + '</div>';
+  openModal("diff-dialog");
+  try {
+    const res = await apiPost("/_local/api/checkpoints/" + encodeURIComponent(cpId) + "/diff", {});
+    const diffs = Array.isArray(res.diffs) ? res.diffs : [];
+    const box = document.getElementById("diff-content");
+    if (diffs.length) {
+      box.innerHTML = diffs.map(item =>
+        '<div class="diff-file-hdr">' + esc(item.path || "") + (item.status ? (' (' + esc(item.status) + ')') : '') + '</div>' +
+        (item.diff ? renderDiffTextHtml(item.diff) : '<div style="color:var(--muted)">' + esc(L.diffEmpty) + '</div>')
+      ).join("");
+    } else if (res.diff) {
+      box.innerHTML = renderDiffTextHtml(res.diff);
+    } else {
+      box.innerHTML = '<div style="color:var(--muted)">' + esc(L.diffEmpty) + '</div>';
+    }
+  } catch (e) {
+    setDlgErr("diff-err", e.message);
+    document.getElementById("diff-content").innerHTML = "";
+  }
+}
+
+async function triggerCheckpointRestore(cpId) {
+  const L = tr();
+  openConfirm(L.cpRestoreConfirmTitle, L.cpRestoreConfirmDesc, L.cpRestoreBtn, async () => {
+    await apiPost("/_local/api/checkpoints/" + encodeURIComponent(cpId) + "/restore", {});
+    closeModal("diff-dialog");
+    showToast(L.toastRestored);
+    refresh(false);
+  });
+}
+
+let connectTab = "web";
+function buildConnectSnippet(tab) {
+  const url = (latestData && (latestData.mcp_url || ("http://127.0.0.1:" + latestData.port + "/mcp"))) || "http://127.0.0.1:8787/mcp";
+  const zh = currentLang === "zh";
+  if (tab === "cli") {
+    return (zh
+      ? "# 在客户端节点上生成密钥对，把输出的公钥登记到上方白名单：\n"
+      : "# On the client node, create a keypair and register the printed public key above:\n") +
+      "python3 scripts/signet-sign.py keygen ~/.signet-client.key\n\n" +
+      (zh
+        ? "# 签名调用测试（body 为 MCP JSON-RPC 请求）：\n"
+        : "# Signed call test (body is an MCP JSON-RPC request):\n") +
+      "python3 scripts/signet-sign.py call ~/.signet-client.key <node-name> \"" + url + "\" body.json";
+  }
+  if (tab === "ide") {
+    return (zh
+      ? "# IDE / 通用 MCP 客户端不支持 Ed25519 签名头，无法直连。\n# 请在同一 tailnet 节点上运行一个签名桥接进程，由它转发并签名请求。\n"
+      : "# IDEs and generic MCP clients cannot send Ed25519 signature headers.\n# Run a signing bridge on a tailnet node to forward and sign requests.\n") +
+      "URL: " + url + "\n" +
+      "Headers: X-Signet-Node, X-Signet-Timestamp, X-Signet-Signature";
+  }
+  return (zh
+    ? "# 签名客户端连接方式：\n"
+    : "# Signing client connection:\n") +
+    "URL: " + url + "\n" +
+    (zh
+      ? "# 节点须在同一 tailnet 且已登记白名单；每次请求按 METHOD\\nPATH\\nTIMESTAMP\\nSHA256(body) 签名。"
+      : "# The node must be on the same tailnet and allowlisted; sign METHOD\\nPATH\\nTIMESTAMP\\nSHA256(body) on every request.");
+}
+
+function renderConnectSnippet() {
+  const pre = document.getElementById("connect-snippet");
+  if (!pre) return;
+  document.querySelectorAll("[data-conn-tab]").forEach(b => {
+    b.setAttribute("aria-pressed", String(b.dataset.connTab === connectTab));
+  });
+  pre.textContent = buildConnectSnippet(connectTab);
+}
+
+let activeJobLogId = "";
+let jobLogTimer = null;
+
+function stopJobLogPoll() {
+  if (jobLogTimer) { clearInterval(jobLogTimer); jobLogTimer = null; }
+}
+
+async function fetchJobLogOnce(jid, initial) {
+  const L = tr();
+  const pre = document.getElementById("job-log-pre");
+  const meta = document.getElementById("job-log-meta");
+  const cmdEl = document.getElementById("job-log-cmd");
+  const cancelBtn = document.getElementById("job-log-cancel");
+  try {
+    const r = await fetch("/_local/api/jobs/" + encodeURIComponent(jid) + "/output", { cache: "no-store" });
+    let d = {};
+    try { d = await r.json(); } catch (e) {}
+    if (!r.ok || d.ok === false || !d.job) {
+      throw new Error(d.error || ("HTTP " + r.status));
+    }
+    const j = d.job;
+    setDlgErr("job-log-err", "");
+    setText("job-log-sub", jid + (j.cwd ? (" · " + j.cwd) : ""));
+    const active = j.status === "running" || j.status === "queued";
+    cancelBtn.hidden = !active;
+    meta.innerHTML = statusPillHtml(j.status, j.exit_code) +
+      '<span class="pill mono">' + esc(j.tool || "-") + '</span>' +
+      (j.elapsed_sec !== undefined && j.elapsed_sec !== null ? '<span class="pill mono">' + esc(j.elapsed_sec + "s") + '</span>' : '');
+    const argStr = Array.isArray(j.args) && j.args.length ? (j.tool + " " + j.args.join(" ")) : "";
+    cmdEl.hidden = !argStr;
+    cmdEl.textContent = argStr;
+    const combined = [j.stdout, j.stderr ? ("--- stderr ---\n" + j.stderr) : "", j.error ? ("--- error ---\n" + j.error) : ""].filter(Boolean).join("\n");
+    const nextText = combined || L.jobLogEmpty;
+    const atBottom = initial || (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 36;
+    if (pre.textContent !== nextText) {
+      pre.textContent = nextText;
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    }
+    if (!active) stopJobLogPoll();
+  } catch (e) {
+    setDlgErr("job-log-err", e.message);
+    stopJobLogPoll();
+  }
+}
+
+async function openJobLog(jid) {
+  const L = tr();
+  activeJobLogId = jid;
+  stopJobLogPoll();
+  setText("job-log-title", L.jobLogTitle);
+  setText("job-log-sub", jid);
+  document.getElementById("job-log-meta").innerHTML = "";
+  document.getElementById("job-log-cmd").hidden = true;
+  document.getElementById("job-log-cancel").hidden = true;
+  setDlgErr("job-log-err", "");
+  document.getElementById("job-log-pre").textContent = L.jobLogLoading;
+  openModal("job-log-dialog");
+  await fetchJobLogOnce(jid, true);
+  const dlg = document.getElementById("job-log-dialog");
+  if (dlg && dlg.open && !document.getElementById("job-log-cancel").hidden) {
+    jobLogTimer = setInterval(() => {
+      if (!dlg.open || activeJobLogId !== jid) { stopJobLogPoll(); return; }
+      fetchJobLogOnce(jid, false);
+    }, 1500);
+  }
+}
+document.getElementById("job-log-dialog").addEventListener("close", () => {
+  stopJobLogPoll();
+  activeJobLogId = "";
+});
+
+// Memory & Multi-Client Collab Board Controller
+function isBuiltinMemoryEnabled(d) {
+  if (!d) return true;
+  if (typeof d.builtin_memory_enabled === "boolean") return d.builtin_memory_enabled;
+  if (d.memory_summary && typeof d.memory_summary.enabled === "boolean") return d.memory_summary.enabled;
+  return true;
+}
+
+function getExternalMemoryServers(d) {
+  const list = d && d.memory_summary && Array.isArray(d.memory_summary.external_memory_servers)
+    ? d.memory_summary.external_memory_servers
+    : [];
+  return list.map(x => String(x || "").trim()).filter(Boolean);
+}
+
+function normalizeScopeName(s) {
+  if (typeof s === "string") return s.trim();
+  if (s && typeof s === "object") return String(s.scope || s.name || s.id || "").trim();
+  return "";
+}
+
+function normalizeThreadItem(t) {
+  if (typeof t === "string") return { id: t.trim(), count: null };
+  if (t && typeof t === "object") {
+    const id = String(t.thread_id || t.id || t.name || "").trim();
+    const count = (typeof t.count === "number")
+      ? t.count
+      : ((typeof t.post_count === "number") ? t.post_count : null);
+    return { id, count };
+  }
+  return { id: "", count: null };
+}
+
+function updateScopeOptions(scopes) {
+  const L = tr();
+  const sel = document.getElementById("mem-filter-scope");
+  const dl = document.getElementById("mem-scope-datalist");
+  const seen = new Set(["global"]);
+  (Array.isArray(scopes) ? scopes : []).forEach(s => {
+    const name = normalizeScopeName(s);
+    if (name) seen.add(name);
+  });
+  memItems.forEach(it => {
+    const sc = String(it.scope || "").trim();
+    if (sc) seen.add(sc);
+  });
+  collabPosts.forEach(p => {
+    const sc = String(p.scope || "").trim();
+    if (sc) seen.add(sc);
+  });
+  const ordered = ["global", ...Array.from(seen).filter(x => x !== "global").sort()];
+
+  if (sel) {
+    const prev = sel.value;
+    if (prev && !seen.has(prev)) ordered.push(prev);
+    sel.innerHTML = '<option value="" id="mem-scope-opt-all">' + esc(L.memScopeAll) + '</option>' +
+      ordered.map(sc => '<option value="' + esc(sc) + '">' + esc(sc) + '</option>').join("");
+    sel.value = prev;
+  }
+  if (dl) {
+    dl.innerHTML = ordered.map(sc => '<option value="' + esc(sc) + '"></option>').join("");
+  }
+}
+
+function updateThreadDatalist(threads) {
+  const dl = document.getElementById("collab-thread-datalist");
+  if (!dl) return;
+  const seen = new Set(["default"]);
+  (Array.isArray(threads) ? threads : []).forEach(t => {
+    const norm = normalizeThreadItem(t);
+    if (norm.id) seen.add(norm.id);
+  });
+  collabPosts.forEach(p => {
+    const tid = String(p.thread_id || "").trim();
+    if (tid) seen.add(tid);
+  });
+  const ordered = ["default", ...Array.from(seen).filter(x => x !== "default").sort()];
+  dl.innerHTML = ordered.map(tid => '<option value="' + esc(tid) + '"></option>').join("");
+}
+
+function syncMemorySubTabUI() {
+  document.querySelectorAll("[data-mem-tab]").forEach(b => {
+    b.setAttribute("aria-pressed", String(b.dataset.memTab === memorySubTab));
+  });
+  const pMem = document.getElementById("mem-panel-memory");
+  const pBoard = document.getElementById("mem-panel-board");
+  if (pMem) pMem.hidden = memorySubTab !== "memory";
+  if (pBoard) pBoard.hidden = memorySubTab !== "board";
+}
+
+function setMemorySubTab(tab) {
+  memorySubTab = (tab === "board") ? "board" : "memory";
+  try { localStorage.setItem("signet-mem-tab", memorySubTab); } catch (e) {}
+  syncMemorySubTabUI();
+  ensureMemoryViewLoaded();
+}
+
+function updateMemoryBadgesFromState() {
+  const L = tr();
+  const ms = (latestData && latestData.memory_summary) || {};
+  const total = Number(ms.total ?? memItems.length) || 0;
+  const pinned = Number(ms.pinned_count) || 0;
+  const leases = collabLoaded ? collabLeases.length : (Number(ms.active_leases) || 0);
+  const threads = Number(ms.threads_count) || 0;
+  const boardCount = collabLoaded ? collabPosts.length : (Number(ms.board_max_seq) || 0);
+
+  const navBadge = document.getElementById("nav-badge-memory");
+  if (navBadge) {
+    const navTot = total + leases;
+    navBadge.hidden = navTot === 0;
+    navBadge.textContent = String(navTot);
+  }
+  const memTabBadge = document.getElementById("mem-tab-memory-badge");
+  if (memTabBadge) {
+    memTabBadge.hidden = total === 0;
+    memTabBadge.textContent = String(total);
+  }
+  const boardTabBadge = document.getElementById("mem-tab-board-badge");
+  if (boardTabBadge) {
+    if (leases > 0) {
+      boardTabBadge.hidden = false;
+      boardTabBadge.className = "seg-badge warn";
+      boardTabBadge.textContent = String(leases) + " " + L.collabLeaseUnit;
+    } else if (boardCount > 0) {
+      boardTabBadge.hidden = false;
+      boardTabBadge.className = "seg-badge";
+      boardTabBadge.textContent = String(boardCount);
+    } else {
+      boardTabBadge.hidden = true;
+    }
+  }
+  setText("mem-summary-meta", L.memSummaryText(total, pinned, threads, leases));
+}
+
+function renderMemorySummary(d) {
+  const L = tr();
+  const enabled = isBuiltinMemoryEnabled(d);
+  const extSrvs = getExternalMemoryServers(d);
+  const sw = document.getElementById("mem-enabled-switch");
+  if (sw) sw.setAttribute("aria-checked", String(enabled));
+  const banner = document.getElementById("mem-disabled-banner");
+  if (banner) {
+    banner.hidden = enabled;
+    setText("mem-disabled-note", extSrvs.length ? L.memDisabledExtNote(extSrvs.join(", ")) : L.memDisabledNote);
+  }
+  const conflictBanner = document.getElementById("mem-ext-conflict-banner");
+  if (conflictBanner) {
+    const showConflict = enabled && extSrvs.length > 0;
+    conflictBanner.hidden = !showConflict;
+    if (showConflict) {
+      setText("mem-ext-conflict-note", L.memExtConflictNote(extSrvs.join(", ")));
+    }
+  }
+
+  updateMemoryBadgesFromState();
+
+  const summarySig = JSON.stringify((d && d.memory_summary) || null) + "|" + String(enabled);
+  if (summarySig !== lastMemSummarySig) {
+    lastMemSummarySig = summarySig;
+    memStale = true;
+    collabStale = true;
+    lastSig.memList = "";
+    renderMemoryList();
+  }
+  if (currentView === "memory") {
+    ensureMemoryViewLoaded();
+  }
+}
+
+function ensureMemoryViewLoaded() {
+  if (currentView !== "memory") return;
+  if (memorySubTab === "memory") {
+    if ((!memLoaded || memStale) && !memLoading) loadMemory(false);
+  } else {
+    if ((!collabLoaded || collabStale) && !collabLoading) loadCollab(false);
+  }
+}
+
+async function loadMemory(showErrToast) {
+  const reqId = ++memReqSeq;
+  memLoading = true;
+  memError = "";
+  if (!memLoaded) {
+    lastSig.memList = "";
+    renderMemoryList();
+  }
+  try {
+    const params = new URLSearchParams();
+    const qEl = document.getElementById("mem-search");
+    const scEl = document.getElementById("mem-filter-scope");
+    const kdEl = document.getElementById("mem-filter-kind");
+    const pinEl = document.getElementById("mem-filter-pinned");
+    const q = qEl ? qEl.value.trim() : "";
+    const sc = scEl ? scEl.value : "";
+    const kd = kdEl ? kdEl.value : "";
+    const pinned = !!(pinEl && pinEl.checked);
+    if (q) params.set("q", q);
+    if (sc) params.set("scope", sc);
+    if (kd) params.set("kind", kd);
+    if (pinned) params.set("pinned", "true");
+    params.set("limit", "100");
+
+    const r = await fetch("/_local/api/memory?" + params.toString(), { cache: "no-store" });
+    let data = {};
+    try { data = await r.json(); } catch (e) {}
+    if (reqId !== memReqSeq) return;
+    if (!r.ok || data.ok === false) {
+      throw new Error(data.error || ("HTTP " + r.status));
+    }
+    memItems = Array.isArray(data.items) ? data.items : [];
+    memScopes = Array.isArray(data.scopes) ? data.scopes : [];
+    memStats = (data.stats && typeof data.stats === "object") ? data.stats : {};
+    memLoaded = true;
+    memStale = false;
+    updateScopeOptions(memScopes);
+    updateMemoryBadgesFromState();
+  } catch (e) {
+    if (reqId !== memReqSeq) return;
+    memError = (e && e.message) ? e.message : "Failed to load memory";
+    memLoaded = true;
+    memStale = false;
+    if (showErrToast) showToast(tr().toastErr(memError));
+  } finally {
+    if (reqId === memReqSeq) {
+      memLoading = false;
+      lastSig.memList = "";
+      renderMemoryList();
+    }
+  }
+}
+
+function memKindPillClass(kind) {
+  const k = String(kind || "").toLowerCase();
+  if (k === "rule") return "info";
+  if (k === "pitfall") return "warn";
+  if (k === "decision") return "accent";
+  return "";
+}
+
+function renderMemoryList() {
+  const wrap = document.getElementById("mem-list-wrap");
+  if (!wrap) return;
+  const L = tr();
+  const enabled = isBuiltinMemoryEnabled(latestData);
+  const extSrvs = getExternalMemoryServers(latestData);
+  const sig = currentLang + "|" + String(enabled) + "|" + extSrvs.join(",") + "|" + String(memLoading) + "|" + memError + "|" + JSON.stringify(memItems);
+  if (sig === lastSig.memList) return;
+  lastSig.memList = sig;
+
+  if (memLoading && !memItems.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(L.memLoading) + '</div>';
+    return;
+  }
+  if (memError && !memItems.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(memError) + '</div>';
+    return;
+  }
+  if (!memItems.length) {
+    const emptyMsg = enabled
+      ? L.memEmpty
+      : (extSrvs.length ? L.memEmptyDelegated(extSrvs.join(", ")) : L.memEmptyDisabled);
+    wrap.innerHTML = '<div class="empty">' + esc(emptyMsg) + '</div>';
+    return;
+  }
+
+  const validIds = new Set(memItems.map(it => String(it.id || "")).filter(Boolean));
+  pruneSetTo(openMemIds, validIds, MAX_OPEN_MEM);
+
+  wrap.innerHTML = '<div class="mem-list">' + memItems.map(it => {
+    const id = String(it.id || "");
+    const pinned = !!it.pinned;
+    const isHuman = String(it.trust_tier || "").toLowerCase() === "human";
+    const kind = String(it.kind || "fact").toLowerCase();
+    const kindLbl = (L.memKinds && L.memKinds[kind]) || kind;
+    const scope = String(it.scope || "global");
+    const author = String(it.author || "").trim();
+    const title = String(it.title || "(Untitled)");
+    const rawContent = String(it.content || "");
+    const rawSummary = String(it.summary || "").trim();
+    const previewSummary = rawSummary || (rawContent.length > 150 ? (rawContent.slice(0, 150) + "...") : rawContent);
+    const tags = Array.isArray(it.tags)
+      ? it.tags.map(t => String(t).trim()).filter(Boolean)
+      : (typeof it.tags === "string" ? it.tags.split(",").map(t => t.trim()).filter(Boolean) : []);
+    const openAttr = openMemIds.has(id) ? " open" : "";
+    const tsStr = fmtDateTime(it.updated_at || it.created_at);
+
+    return '<article class="mem-card' + (pinned ? ' is-pinned' : '') + '">' +
+      '<div class="mem-card-head">' +
+        '<div class="mem-card-badges">' +
+          (pinned ? '<span class="pill accent">★ ' + esc(L.memPinnedTag) + '</span>' : '') +
+          '<span class="pill ' + (isHuman ? 'ok' : '') + '">' + esc(isHuman ? L.memTrustHuman : L.memTrustAgent) + '</span>' +
+          '<span class="pill ' + memKindPillClass(kind) + '">' + esc(kindLbl) + '</span>' +
+          '<span class="chip">' + esc(scope) + '</span>' +
+          (author ? '<span class="meta-tag">@' + esc(author) + '</span>' : '') +
+        '</div>' +
+        '<div class="mem-card-acts">' +
+          '<button type="button" class="btn btn-ghost btn-xs" data-action="mem-toggle-pin" data-id="' + esc(id) + '" data-next="' + String(!pinned) + '">' +
+            esc(pinned ? L.memUnpinBtn : L.memPinBtn) +
+          '</button>' +
+          (!isHuman
+            ? '<button type="button" class="btn btn-xs" data-action="mem-promote" data-id="' + esc(id) + '">' + esc(L.memPromoteBtn) + '</button>'
+            : '') +
+          '<button type="button" class="btn btn-xs" data-action="mem-edit" data-id="' + esc(id) + '">' + esc(L.memEditBtn) + '</button>' +
+          '<button type="button" class="btn btn-danger btn-xs" data-action="mem-delete" data-id="' + esc(id) + '">' + esc(L.memDeleteBtn) + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="mem-card-title">' + esc(title) + '</div>' +
+      (previewSummary ? '<p class="mem-card-summary">' + esc(previewSummary) + '</p>' : '') +
+      (rawContent
+        ? '<details class="mem-details" data-mem-detail-id="' + esc(id) + '"' + openAttr + '>' +
+            '<summary>' + esc(L.memViewContent) + '</summary>' +
+            '<div class="mem-content-body">' + esc(rawContent) + '</div>' +
+          '</details>'
+        : '') +
+      '<div class="mem-card-foot">' +
+        '<div class="chip-row">' + tags.map(tg => '<span class="chip">#' + esc(tg) + '</span>').join("") + '</div>' +
+        '<span class="meta-tag">' + (it.seq ? ('#' + esc(it.seq) + ' · ') : '') + esc(tsStr) + '</span>' +
+      '</div>' +
+    '</article>';
+  }).join("") + '</div>';
+}
+
+async function loadCollab(showErrToast) {
+  const reqId = ++collabReqSeq;
+  collabLoading = true;
+  collabError = "";
+  if (!collabLoaded) {
+    lastSig.collabPosts = "";
+    renderCollabPosts();
+  }
+  try {
+    const params = new URLSearchParams();
+    const kindEl = document.getElementById("collab-filter-kind");
+    const kind = kindEl ? kindEl.value : "";
+    if (collabFilterThread) params.set("thread_id", collabFilterThread);
+    if (kind) params.set("kind", kind);
+    params.set("limit", "80");
+
+    const r = await fetch("/_local/api/collab?" + params.toString(), { cache: "no-store" });
+    let data = {};
+    try { data = await r.json(); } catch (e) {}
+    if (reqId !== collabReqSeq) return;
+    if (!r.ok || data.ok === false) {
+      throw new Error(data.error || ("HTTP " + r.status));
+    }
+    collabPosts = Array.isArray(data.posts) ? data.posts : [];
+    collabThreads = Array.isArray(data.threads) ? data.threads : [];
+    collabLeases = Array.isArray(data.leases) ? data.leases : [];
+    collabFetchedAtMs = Date.now();
+    collabLoaded = true;
+    collabStale = false;
+    updateScopeOptions(memScopes);
+    updateThreadDatalist(collabThreads);
+    updateMemoryBadgesFromState();
+  } catch (e) {
+    if (reqId !== collabReqSeq) return;
+    collabError = (e && e.message) ? e.message : "Failed to load collab board";
+    collabLoaded = true;
+    collabStale = false;
+    if (showErrToast) showToast(tr().toastErr(collabError));
+  } finally {
+    if (reqId === collabReqSeq) {
+      collabLoading = false;
+      lastSig.collabLeases = "";
+      lastSig.collabThreads = "";
+      lastSig.collabPosts = "";
+      renderCollabLeases();
+      renderCollabThreads();
+      renderCollabPosts();
+    }
+  }
+}
+
+function calcLeaseRemainingSec(lease) {
+  const baseRem = Number(lease.remaining_sec);
+  if (isFinite(baseRem) && collabFetchedAtMs > 0) {
+    const elapsed = (Date.now() - collabFetchedAtMs) / 1000;
+    return Math.max(0, Math.ceil(baseRem - elapsed));
+  }
+  if (lease.lease_until) {
+    const raw = Number(lease.lease_until);
+    const ms = isFinite(raw) ? (raw > 1e12 ? raw : raw * 1000) : Date.parse(lease.lease_until);
+    if (isFinite(ms)) return Math.max(0, Math.ceil((ms - Date.now()) / 1000));
+  }
+  return 0;
+}
+
+function renderCollabLeases() {
+  const panel = document.getElementById("collab-leases-panel");
+  const wrap = document.getElementById("collab-leases-wrap");
+  if (!panel || !wrap) return;
+  const L = tr();
+  const leases = Array.isArray(collabLeases) ? collabLeases : [];
+  panel.hidden = leases.length === 0;
+  setText("collab-leases-count", String(leases.length));
+  if (!leases.length) {
+    wrap.innerHTML = "";
+    lastSig.collabLeases = "";
+    return;
+  }
+  const sig = currentLang + "|" + JSON.stringify(leases);
+  if (sig === lastSig.collabLeases) return;
+  lastSig.collabLeases = sig;
+
+  wrap.innerHTML = leases.map((ls, idx) => {
+    const lid = String(ls.lease_id || "");
+    const pkey = String(ls.path_key || "");
+    const owner = String(ls.owner_author || ls.owner_principal || "agent");
+    const rem = calcLeaseRemainingSec(ls);
+    const note = String(ls.note || "").trim();
+    const tid = String(ls.thread_id || "").trim();
+    return '<div class="lease-row">' +
+      '<div class="lease-main">' +
+        '<span class="lease-path">' + esc(pkey) + '</span>' +
+        (ls.is_prefix ? '<span class="pill">' + esc(L.collabLeasePrefix) + '</span>' : '') +
+        '<span class="pill info">@' + esc(owner) + '</span>' +
+        '<span class="pill warn mono" data-lease-rem="' + idx + '">' + esc(fmtCountdown(rem)) + '</span>' +
+        (tid ? '<span class="chip">' + esc(tid) + '</span>' : '') +
+        (note ? '<span class="lease-note">' + esc(note) + '</span>' : '') +
+      '</div>' +
+      '<button type="button" class="btn btn-danger btn-xs" data-action="lease-release" data-lease-id="' + esc(lid) + '" data-path-key="' + esc(pkey) + '" data-owner="' + esc(owner) + '">' +
+        esc(L.collabLeaseReleaseBtn) +
+      '</button>' +
+    '</div>';
+  }).join("");
+}
+
+function tickLeaseCountdowns() {
+  if (currentView !== "memory" || memorySubTab !== "board" || !collabLeases.length) return;
+  let expiredAny = false;
+  collabLeases.forEach((ls, idx) => {
+    const rem = calcLeaseRemainingSec(ls);
+    const el = document.querySelector('[data-lease-rem="' + idx + '"]');
+    if (el) el.textContent = fmtCountdown(rem);
+    if (rem <= 0) expiredAny = true;
+  });
+  if (expiredAny && !collabLoading) {
+    loadCollab(false);
+  }
+}
+
+function renderCollabThreads() {
+  const wrap = document.getElementById("collab-thread-pills");
+  if (!wrap) return;
+  const L = tr();
+  const normalized = [];
+  const seen = new Set();
+  (Array.isArray(collabThreads) ? collabThreads : []).forEach(t => {
+    const norm = normalizeThreadItem(t);
+    if (norm.id && !seen.has(norm.id)) {
+      seen.add(norm.id);
+      normalized.push(norm);
+    }
+  });
+  if (collabFilterThread && !seen.has(collabFilterThread)) {
+    normalized.push({ id: collabFilterThread, count: null });
+  }
+
+  const sig = currentLang + "|" + collabFilterThread + "|" + JSON.stringify(normalized);
+  if (sig === lastSig.collabThreads) return;
+  lastSig.collabThreads = sig;
+
+  wrap.innerHTML =
+    '<button type="button" class="thread-pill" data-collab-thread="" aria-pressed="' + String(!collabFilterThread) + '">' +
+      esc(L.collabThreadAll) +
+    '</button>' +
+    normalized.map(t =>
+      '<button type="button" class="thread-pill" data-collab-thread="' + esc(t.id) + '" aria-pressed="' + String(collabFilterThread === t.id) + '">' +
+        esc(t.id) + (t.count !== null ? (' (' + esc(t.count) + ')') : '') +
+      '</button>'
+    ).join("");
+}
+
+function collabKindPillClass(kind) {
+  const k = String(kind || "").toLowerCase();
+  if (k === "directive") return "warn";
+  if (k === "handoff") return "info";
+  if (k === "finding") return "ok";
+  return "";
+}
+
+function renderCollabPosts() {
+  const wrap = document.getElementById("collab-posts-wrap");
+  if (!wrap) return;
+  const L = tr();
+  const sig = currentLang + "|" + String(collabLoading) + "|" + collabError + "|" + JSON.stringify(collabPosts);
+  if (sig === lastSig.collabPosts) return;
+  lastSig.collabPosts = sig;
+
+  if (collabLoading && !collabPosts.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(L.collabLoading) + '</div>';
+    return;
+  }
+  if (collabError && !collabPosts.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(collabError) + '</div>';
+    return;
+  }
+  if (!collabPosts.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(L.collabEmpty) + '</div>';
+    return;
+  }
+
+  wrap.innerHTML = '<div class="collab-list">' + collabPosts.map(p => {
+    const seq = Number(p.seq) || 0;
+    const isHuman = String(p.trust_tier || "").toLowerCase() === "human";
+    const author = String(p.author || p.principal_id || (isHuman ? "human" : "agent"));
+    const kind = String(p.kind || "note").toLowerCase();
+    const kindLbl = (L.collabKinds && L.collabKinds[kind]) || kind;
+    const tid = String(p.thread_id || "default");
+    const scope = String(p.scope || "global");
+    const toAuthor = String(p.to_author || "").trim();
+    const wt = String(p.worktree_path || "").trim();
+    const branch = String(p.branch || "").trim();
+    const refs = Array.isArray(p.refs)
+      ? p.refs.map(r => String(r).trim()).filter(Boolean)
+      : (typeof p.refs === "string" && p.refs.trim() ? [p.refs.trim()] : []);
+    const hasFoot = !!(wt || branch || refs.length);
+
+    return '<article class="collab-post' + (isHuman ? ' is-human' : '') + '">' +
+      '<div class="collab-post-head">' +
+        '<div class="collab-post-meta">' +
+          '<span class="meta-tag">#' + esc(seq) + '</span>' +
+          '<span class="pill ' + (isHuman ? 'ok' : 'info') + '">' + esc(isHuman ? L.collabTrustHuman : L.collabTrustAgent) + '</span>' +
+          '<span class="collab-author">' + esc(author) + '</span>' +
+          (toAuthor ? '<span class="chip">-&gt; @' + esc(toAuthor.replace(/^@+/, "")) + '</span>' : '') +
+          '<span class="pill ' + collabKindPillClass(kind) + '">' + esc(kindLbl) + '</span>' +
+          '<span class="chip">' + esc(tid) + '</span>' +
+          '<span class="chip">' + esc(scope) + '</span>' +
+        '</div>' +
+        '<div class="collab-post-acts">' +
+          '<span class="meta-tag">' + esc(fmtDateTime(p.created_at)) + '</span>' +
+          '<button type="button" class="btn btn-xs" data-action="collab-promote" data-seq="' + esc(seq) + '">' + esc(L.collabPromoteBtn) + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="collab-post-body">' + esc(p.body || "") + '</div>' +
+      (hasFoot
+        ? '<div class="collab-post-foot">' +
+            (branch ? '<span class="chip">branch: ' + esc(branch) + '</span>' : '') +
+            (wt ? '<span class="chip">wt: ' + esc(wt) + '</span>' : '') +
+            refs.map(r => '<span class="chip">ref: ' + esc(r) + '</span>').join("") +
+          '</div>'
+        : '') +
+    '</article>';
+  }).join("") + '</div>';
+}
+
+function openMemoryDialog(mode, data) {
+  const L = tr();
+  const d = data || {};
+  memDialogState = {
+    mode: mode || "create",
+    id: String(d.id || ""),
+    seq: Number(d.seq) || 0
+  };
+  setDlgErr("mem-dlg-err", "");
+  if (mode === "edit") {
+    setText("mem-dlg-title", L.memDlgEditTitle);
+    setText("mem-dlg-sub", L.memDlgSub);
+  } else if (mode === "promote") {
+    setText("mem-dlg-title", L.memDlgPromoteTitle);
+    setText("mem-dlg-sub", L.memDlgPromoteSub);
+  } else {
+    setText("mem-dlg-title", L.memDlgAddTitle);
+    setText("mem-dlg-sub", L.memDlgSub);
+  }
+
+  const summaryField = document.getElementById("mem-dlg-summary-field");
+  if (summaryField) summaryField.hidden = false;
+  const tagsField = document.getElementById("mem-dlg-tags-field");
+  if (tagsField) tagsField.hidden = false;
+
+  const activeScopeFilter = (document.getElementById("mem-filter-scope") && document.getElementById("mem-filter-scope").value) || "global";
+  document.getElementById("mem-dlg-scope").value = String(d.scope || activeScopeFilter || "global");
+  document.getElementById("mem-dlg-kind").value = String(d.kind || "rule");
+  document.getElementById("mem-dlg-title-in").value = String(d.title || "");
+  document.getElementById("mem-dlg-summary").value = String(d.summary || "");
+  document.getElementById("mem-dlg-content").value = String(d.content || "");
+  const tagsStr = Array.isArray(d.tags) ? d.tags.join(", ") : String(d.tags || "");
+  document.getElementById("mem-dlg-tags").value = tagsStr;
+  document.getElementById("mem-dlg-pinned").checked = (mode === "promote") ? true : !!d.pinned;
+
+  openModal("memory-dialog");
+  const titleEl = document.getElementById("mem-dlg-title-in");
+  if (titleEl) setTimeout(() => titleEl.focus(), 20);
+}
+
+async function saveMemoryDialog() {
+  const L = tr();
+  setDlgErr("mem-dlg-err", "");
+  const scope = (document.getElementById("mem-dlg-scope").value || "").trim() || "global";
+  const kind = document.getElementById("mem-dlg-kind").value || "rule";
+  const title = (document.getElementById("mem-dlg-title-in").value || "").trim();
+  const summary = (document.getElementById("mem-dlg-summary").value || "").trim();
+  const content = (document.getElementById("mem-dlg-content").value || "").trim();
+  const pinned = !!document.getElementById("mem-dlg-pinned").checked;
+  const tagsRaw = (document.getElementById("mem-dlg-tags").value || "").trim();
+  const tags = tagsRaw ? tagsRaw.split(",").map(s => s.trim()).filter(Boolean) : [];
+
+  if (!title || !content) {
+    setDlgErr("mem-dlg-err", L.memDlgNeedFields);
+    return;
+  }
+
+  try {
+    if (memDialogState.mode === "promote") {
+      await apiPost("/_local/api/collab/promote", {
+        seq: memDialogState.seq,
+        title,
+        summary,
+        body: content,
+        scope,
+        kind,
+        tags,
+        pinned
+      });
+      closeModal("memory-dialog");
+      showToast(L.toastCollabPromoted);
+      memStale = true;
+      await Promise.all([loadCollab(false), refresh(false)]);
+    } else {
+      const payload = { title, content, summary, scope, kind, tags, pinned };
+      if (memDialogState.mode === "edit" && memDialogState.id) {
+        payload.id = memDialogState.id;
+      }
+      await apiPost("/_local/api/memory", payload);
+      closeModal("memory-dialog");
+      showToast(L.toastMemSaved);
+      await Promise.all([loadMemory(false), refresh(false)]);
+    }
+  } catch (e) {
+    setDlgErr("mem-dlg-err", e.message);
+  }
+}
+
+async function exportMemoryMarkdown() {
+  const L = tr();
+  const scEl = document.getElementById("mem-filter-scope");
+  const sc = scEl ? scEl.value.trim() : "";
+  const qs = sc ? ("?scope=" + encodeURIComponent(sc)) : "";
+  const r = await fetch("/_local/api/memory/export" + qs, { cache: "no-store" });
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok || data.ok === false) {
+    throw new Error(data.error || ("HTTP " + r.status));
+  }
+  await copyText(String(data.markdown || ""));
+  showToast(L.toastMemExported);
+}
+
+async function submitCollabPost() {
+  const L = tr();
+  const scopeEl = document.getElementById("collab-post-scope");
+  const threadEl = document.getElementById("collab-post-thread");
+  const kindEl = document.getElementById("collab-post-kind");
+  const toEl = document.getElementById("collab-post-to");
+  const bodyEl = document.getElementById("collab-post-body");
+  const submitBtn = document.getElementById("collab-post-submit");
+  if (!bodyEl) return;
+
+  const body = bodyEl.value.trim();
+  if (!body) {
+    showToast(L.collabNeedBody);
+    bodyEl.focus();
+    return;
+  }
+  const scope = (scopeEl && scopeEl.value.trim()) || "global";
+  const thread_id = (threadEl && threadEl.value.trim()) || "default";
+  const kind = (kindEl && kindEl.value) || "directive";
+  const to_author = (toEl && toEl.value.trim().replace(/^@+/, "")) || "";
+
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    await apiPost("/_local/api/collab/post", { body, scope, thread_id, kind, to_author });
+    bodyEl.value = "";
+    boardDraft.body = "";
+    showToast(L.toastCollabPosted);
+    await Promise.all([loadCollab(false), refresh(false)]);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+function buildHandoffPrompt() {
+  const scopeEl = document.getElementById("collab-post-scope");
+  const scope = (scopeEl && scopeEl.value.trim()) || "global";
+  const tid = collabFilterThread || "";
+  const args = ['action="resume"'];
+  if (scope && scope !== "global") args.push('scope="' + scope + '"');
+  if (tid) args.push('thread_id="' + tid + '"');
+  const resumeCall = "collab_board(" + args.join(", ") + ")";
+  const builtinOn = isBuiltinMemoryEnabled(latestData);
+  const extSrvs = getExternalMemoryServers(latestData);
+
+  if (builtinOn) {
+    const memCall = (scope && scope !== "global")
+      ? ('memory_manage(action="search", scope="' + scope + '", pinned=true)')
+      : 'memory_manage(action="search", pinned=true)';
+    if (currentLang === "zh") {
+      return "请先调用 " + resumeCall + " 拉取最新协作板指令与交接状态，并调用 " + memCall + " 同步项目置顶记忆，然后再继续当前任务。";
+    }
+    return "First call " + resumeCall + " to read the latest directives and handoff context, and call " + memCall + " to sync pinned project memory before continuing.";
+  }
+
+  if (extSrvs.length > 0) {
+    const extLabel = extSrvs.slice(0, 2).join(", ");
+    if (currentLang === "zh") {
+      return "请先调用 " + resumeCall + " 拉取最新协作板指令与交接状态，并按需通过外置记忆服务（" + extLabel + "）同步项目规则，然后再继续当前任务。";
+    }
+    return "First call " + resumeCall + " to read the latest directives and handoff context, and sync project rules from external memory (" + extLabel + ") as needed before continuing.";
+  }
+
+  if (currentLang === "zh") {
+    return "请先调用 " + resumeCall + " 拉取最新协作板指令、最近轨迹与交接状态，然后再继续当前任务。";
+  }
+  return "First call " + resumeCall + " to read the latest directives, recent activity, and handoff context before continuing.";
+}
+
+// Central Event Delegation
+document.addEventListener("click", async (ev) => {
+  const hubHelpPop = document.getElementById("hub-mode-guide");
+  if (hubHelpPop && hubHelpPop.open && !hubHelpPop.contains(ev.target)) {
+    hubHelpPop.open = false;
+  }
+
+  const themeBtn = ev.target.closest("[data-theme-btn]");
+  if (themeBtn) { applyTheme(themeBtn.dataset.themeBtn, true); return; }
+
+  const langBtn = ev.target.closest("[data-lang-btn]");
+  if (langBtn) { setLang(langBtn.dataset.langBtn); return; }
+
+  const navBtn = ev.target.closest(".nav-btn");
+  if (navBtn && !navBtn.disabled) { setView(navBtn.dataset.view); return; }
+
+  const filterBtn = ev.target.closest("[data-filter]");
+  if (filterBtn) {
+    auditFilter = filterBtn.dataset.filter;
+    document.querySelectorAll("[data-filter]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.filter === auditFilter)));
+    renderAuditOnly();
+    return;
+  }
+
+  const hdModeBtn = ev.target.closest("[data-hd-mode]");
+  if (hdModeBtn) {
+    const m = hdModeBtn.dataset.hdMode;
+    hdImportMode = (m === "catalog" || m === "direct") ? m : "auto";
+    document.querySelectorAll("[data-hd-mode]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.hdMode === hdImportMode)));
+    return;
+  }
+
+  const haTabBtn = ev.target.closest("[data-ha-tab]");
+  if (haTabBtn) {
+    haTab = haTabBtn.dataset.haTab === "json" ? "json" : "form";
+    document.querySelectorAll("[data-ha-tab]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.haTab === haTab)));
+    document.getElementById("ha-panel-form").hidden = haTab !== "form";
+    document.getElementById("ha-panel-json").hidden = haTab !== "json";
+    setDlgErr("ha-err", "");
+    return;
+  }
+
+  const connTabBtn = ev.target.closest("[data-conn-tab]");
+  if (connTabBtn) {
+    connectTab = connTabBtn.dataset.connTab;
+    renderConnectSnippet();
+    return;
+  }
+
+  const memTabBtn = ev.target.closest("[data-mem-tab]");
+  if (memTabBtn) {
+    setMemorySubTab(memTabBtn.dataset.memTab);
+    return;
+  }
+
+  const threadPillBtn = ev.target.closest("[data-collab-thread]");
+  if (threadPillBtn) {
+    collabFilterThread = threadPillBtn.dataset.collabThread || "";
+    renderCollabThreads();
+    loadCollab(true);
+    return;
+  }
+
+  const actEl = ev.target.closest("[data-action]");
+  if (!actEl) return;
+  const act = actEl.dataset.action;
+  const L = tr();
+
+  if (act === "cancel-job" || act === "job-log") { ev.preventDefault(); ev.stopPropagation(); }
+
+  try {
+    if (act === "hide-toast") { hideToast(); return; }
+    if (act === "close-dialog") { closeModal(actEl.dataset.dialog); return; }
+    if (act === "manual-refresh") { await refresh(true); return; }
+    if (act === "jump-view") { setView(actEl.dataset.view); return; }
+    if (act === "copy-mcp") {
+      if (!latestData) return;
+      const u = latestData.mcp_url || ("http://127.0.0.1:" + latestData.port + "/mcp");
+      await copyText(u);
+      showToast(L.toastCopiedUrl(u));
+      return;
+    }
+
+    if (act === "identity-add") {
+      const L2 = tr();
+      setDlgErr("identity-add-err", "");
+      const nodeIn = document.getElementById("identity-node-input");
+      const nodeIdIn = document.getElementById("identity-node-id-input");
+      const keyIn = document.getElementById("identity-public-key-input");
+      const node = nodeIn ? nodeIn.value.trim() : "";
+      const nodeId = nodeIdIn ? nodeIdIn.value.trim() : "";
+      const publicKey = keyIn ? keyIn.value.trim() : "";
+      if (!node) { setDlgErr("identity-add-err", L2.identityNeedNode); if (nodeIn) nodeIn.focus(); return; }
+      if (!publicKey) { setDlgErr("identity-add-err", L2.identityNeedKey); if (keyIn) keyIn.focus(); return; }
+      actEl.disabled = true;
+      try {
+        await apiPost("/_local/api/allowlist/add", { node, node_id: nodeId, public_key: publicKey });
+        if (keyIn) keyIn.value = "";
+        showToast(L2.toastIdentityAdded(node));
+        refresh(false);
+      } catch (e) {
+        setDlgErr("identity-add-err", e.message);
+      } finally {
+        actEl.disabled = false;
+      }
+      return;
+    }
+
+    if (act === "identity-remove") {
+      const node = actEl.dataset.node || "";
+      if (!node) return;
+      openConfirm(L.identityRemoveTitle(node), L.identityRemoveDesc, L.identityRemoveBtn, async () => {
+        await apiPost("/_local/api/allowlist/remove", { node });
+        showToast(L.toastIdentityRemoved(node));
+        refresh(false);
+      });
+      return;
+    }
+
+    if (act === "toggle-pause") {
+      if (!latestData || latestData.read_only) return;
+      const next = !latestData.writes_paused;
+      await apiPost("/_local/api/pause", { paused: next });
+      showToast(next ? L.toastPaused : L.toastResumed);
+      refresh(false);
+      return;
+    }
+
+    if (act === "switch-mode") {
+      const mode = actEl.dataset.mode;
+      await apiPost("/_local/api/config", { security_profile: mode });
+      const mObj = L.modes.find(x => x.id === mode);
+      showToast(L.toastModeSwitched(mObj ? mObj.name : mode));
+      refresh(false);
+      return;
+    }
+
+    if (act === "select-ob-mode") {
+      obSelectedMode = actEl.dataset.mode;
+      renderOnboardingModes();
+      return;
+    }
+
+    if (act === "complete-onboarding") {
+      setDlgErr("ob-err", "");
+      const ws = (document.getElementById("ob-ws-input").value || "").trim();
+      if (!ws) { setDlgErr("ob-err", L.obNeedWs); return; }
+      await apiPost("/_local/api/config", { workspace_root: ws, security_profile: obSelectedMode, complete_setup: true });
+      showToast(L.obDone);
+      await refresh(false);
+      setView("overview");
+      return;
+    }
+
+    if (act === "open-folder") {
+      const target = actEl.dataset.target || "workspace";
+      const initP = target === "onboarding"
+        ? document.getElementById("ob-ws-input").value.trim()
+        : (target === "mount" ? document.getElementById("mdlg-path").value.trim()
+        : (target === "hub-cwd" ? document.getElementById("ha-cwd").value.trim() : undefined));
+      await openFolderPicker(target, initP);
+      return;
+    }
+    if (act === "fp-up") { await loadFolderPath(fpState.parent); return; }
+    if (act === "fp-go") { await loadFolderPath(document.getElementById("fp-path-input").value.trim()); return; }
+    if (act === "fp-enter") { await loadFolderPath(actEl.dataset.path); return; }
+    if (act === "fp-select") { await selectCurrentFolder(); return; }
+
+    if (act === "toggle-broad-roots") {
+      const next = !(latestData && latestData.allow_broad_roots);
+      await apiPost("/_local/api/config", { allow_broad_roots: next });
+      showToast(next ? L.toastBroadOn : L.toastBroadOff);
+      refresh(false);
+      return;
+    }
+    if (act === "mount-all-drives") {
+      await apiPost("/_local/api/config", { mount_all_drives: true });
+      showToast(L.toastDrivesMounted);
+      refresh(false);
+      return;
+    }
+    if (act === "toggle-desktop-handoff") {
+      const next = !(latestData && latestData.allow_desktop_handoff);
+      const body = next
+        ? { allow_desktop_handoff: true }
+        : { allow_desktop_handoff: false, allow_clipboard_read: false };
+      await apiPost("/_local/api/config", body);
+      showToast(next ? L.toastDesktopOn : L.toastDesktopOff);
+      refresh(false);
+      return;
+    }
+    if (act === "toggle-clipboard-read") {
+      if (!latestData || !latestData.allow_desktop_handoff) return;
+      const next = !latestData.allow_clipboard_read;
+      await apiPost("/_local/api/config", { allow_clipboard_read: next });
+      showToast(next ? L.toastClipReadOn : L.toastClipReadOff);
+      refresh(false);
+      return;
+    }
+    if (act === "toggle-toolset") {
+      const ts = String(actEl.dataset.ts || "").trim().toLowerCase();
+      if (!ts) return;
+      const cur = new Set(Array.isArray(latestData && latestData.disabled_toolsets) ? latestData.disabled_toolsets : []);
+      if (cur.has(ts)) cur.delete(ts);
+      else cur.add(ts);
+      await apiPost("/_local/api/config", { disabled_toolsets: Array.from(cur) });
+      await refresh(false);
+      const tb2 = (latestData && latestData.token_budget) || {};
+      showToast(L.toastToolsetsUpdated(Number(tb2.schema_tools_count || 0), Number(tb2.schema_est_tokens || 0)));
+      return;
+    }
+    if (act === "toolsets-preset") {
+      const preset = String(actEl.dataset.preset || "").trim().toLowerCase();
+      const liteList = (latestData && latestData.token_budget && Array.isArray(latestData.token_budget.lite_disabled_toolsets))
+        ? latestData.token_budget.lite_disabled_toolsets
+        : ["collab", "memory", "procs", "checkpoints", "net", "office"];
+      const nextDisabled = preset === "lite" ? liteList : [];
+      await apiPost("/_local/api/config", { disabled_toolsets: nextDisabled });
+      await refresh(false);
+      const tb2 = (latestData && latestData.token_budget) || {};
+      showToast(L.toastToolsetsUpdated(Number(tb2.schema_tools_count || 0), Number(tb2.schema_est_tokens || 0)));
+      return;
+    }
+    if (act === "toggle-auto-compact") {
+      const next = !(latestData && latestData.auto_compact_large_outputs);
+      await apiPost("/_local/api/config", { auto_compact_large_outputs: next });
+      showToast(next ? L.toastAutoCompactOn : L.toastAutoCompactOff);
+      refresh(false);
+      return;
+    }
+    if (act === "copy-cloud-prompt") {
+      await copyText(L.cloudQuotaPrompt, L.toastCloudPromptCopied);
+      return;
+    }
+    if (act === "open-vision-dialog") {
+      setDlgErr("vdlg-err", "");
+      const d = latestData || {};
+      const provEl = document.getElementById("vdlg-provider");
+      const urlEl = document.getElementById("vdlg-url");
+      const modelEl = document.getElementById("vdlg-model");
+      const keyEl = document.getElementById("vdlg-key");
+      const clearEl = document.getElementById("vdlg-clear-key");
+      const autoEl = document.getElementById("vdlg-auto");
+      if (provEl) provEl.value = String(d.vision_provider || "off");
+      if (urlEl) urlEl.value = String(d.vision_base_url || "");
+      if (modelEl) modelEl.value = String(d.vision_model || "");
+      if (keyEl) {
+        keyEl.value = "";
+        keyEl.placeholder = d.vision_has_api_key ? L.vdlgKeyPhSaved : L.vdlgKeyPhNew;
+      }
+      if (clearEl) clearEl.checked = false;
+      const clearWrap = document.getElementById("vdlg-clear-key-wrap");
+      if (clearWrap) clearWrap.hidden = !d.vision_has_api_key;
+      if (autoEl) autoEl.checked = d.vision_auto !== false;
+      syncVisionDialogFields();
+      openModal("vision-dialog");
+      return;
+    }
+    if (act === "vision-preset") {
+      const vp = actEl.dataset.vp || "";
+      const provEl = document.getElementById("vdlg-provider");
+      const urlEl = document.getElementById("vdlg-url");
+      const modelEl = document.getElementById("vdlg-model");
+      const autoEl = document.getElementById("vdlg-auto");
+      if (vp === "ollama") {
+        if (provEl) provEl.value = "openai";
+        if (urlEl) urlEl.value = "http://127.0.0.1:11434/v1";
+        if (modelEl && !modelEl.value.trim()) modelEl.value = "qwen2.5vl:7b";
+      } else if (vp === "lmstudio") {
+        if (provEl) provEl.value = "openai";
+        if (urlEl) urlEl.value = "http://127.0.0.1:1234/v1";
+        if (modelEl && !modelEl.value.trim()) modelEl.value = "local-vision-model";
+      } else if (vp === "gemini") {
+        if (provEl) provEl.value = "gemini";
+        if (urlEl) urlEl.value = "https://generativelanguage.googleapis.com/v1beta";
+        if (modelEl) modelEl.value = "gemini-2.5-flash";
+      } else if (vp === "ocr") {
+        if (provEl) provEl.value = "ocr";
+      }
+      if (autoEl) autoEl.checked = true;
+      syncVisionDialogFields();
+      return;
+    }
+    if (act === "save-vision-dialog") {
+      setDlgErr("vdlg-err", "");
+      const prov = (document.getElementById("vdlg-provider") || {}).value || "off";
+      const baseUrl = ((document.getElementById("vdlg-url") || {}).value || "").trim();
+      const model = ((document.getElementById("vdlg-model") || {}).value || "").trim();
+      const apiKey = ((document.getElementById("vdlg-key") || {}).value || "").trim();
+      const clearKey = !!((document.getElementById("vdlg-clear-key") || {}).checked);
+      const autoOn = !!((document.getElementById("vdlg-auto") || {}).checked);
+      const hasSaved = !!(latestData && latestData.vision_has_api_key);
+      if (prov === "openai" && !model) {
+        setDlgErr("vdlg-err", L.vdlgNeedModel);
+        return;
+      }
+      if (prov === "gemini" && !apiKey && (!hasSaved || clearKey)) {
+        setDlgErr("vdlg-err", L.vdlgNeedKey);
+        return;
+      }
+      const payload = {
+        vision_provider: prov,
+        vision_base_url: baseUrl,
+        vision_model: model,
+        vision_auto: autoOn,
+      };
+      if (clearKey) payload.vision_clear_api_key = true;
+      else if (apiKey) payload.vision_api_key = apiKey;
+      try {
+        await apiPost("/_local/api/config", payload);
+        closeModal("vision-dialog");
+        showToast(L.toastVisionSaved);
+        refresh(false);
+      } catch (e) { setDlgErr("vdlg-err", e.message); }
+      return;
+    }
+
+    if (act === "open-add-mount") {
+      setDlgErr("mdlg-err", "");
+      document.getElementById("mdlg-path").value = "";
+      document.getElementById("mdlg-alias").value = "";
+      document.getElementById("mdlg-mode").value = "rw";
+      openModal("mount-dialog");
+      return;
+    }
+
+    if (act === "save-mount") {
+      setDlgErr("mdlg-err", "");
+      const path = document.getElementById("mdlg-path").value.trim();
+      const alias = document.getElementById("mdlg-alias").value.trim();
+      const mode = document.getElementById("mdlg-mode").value === "ro" ? "ro" : "rw";
+      if (!path || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(alias)) {
+        setDlgErr("mdlg-err", L.mdlgNeedBoth);
+        return;
+      }
+      const mounts = normalizeMounts(latestData);
+      if (mounts.some(m => m.alias.toLowerCase() === alias.toLowerCase())) {
+        setDlgErr("mdlg-err", L.mdlgDupAlias);
+        return;
+      }
+      mounts.push({ alias, path, mode });
+      try {
+        await apiPost("/_local/api/config", { extra_mounts: mounts });
+        closeModal("mount-dialog");
+        showToast(L.toastMountsUpdated);
+        refresh(false);
+      } catch (e) { setDlgErr("mdlg-err", e.message); }
+      return;
+    }
+
+    if (act === "toggle-mount-mode") {
+      const alias = actEl.dataset.alias;
+      const mounts = normalizeMounts(latestData).map(m =>
+        m.alias === alias ? { ...m, mode: (m.mode === "ro" ? "rw" : "ro") } : m
+      );
+      await apiPost("/_local/api/config", { extra_mounts: mounts });
+      showToast(L.toastMountsUpdated);
+      refresh(false);
+      return;
+    }
+
+    if (act === "remove-mount") {
+      const alias = actEl.dataset.alias;
+      const mounts = normalizeMounts(latestData).filter(m => m.alias !== alias);
+      await apiPost("/_local/api/config", { extra_mounts: mounts });
+      showToast(L.toastMountsUpdated);
+      refresh(false);
+      return;
+    }
+
+    if (act === "hub-refresh-presets") {
+      await loadHubPresets(true);
+      return;
+    }
+
+    if (act === "hub-add-preset") {
+      const presetId = actEl.dataset.presetId;
+      if (!presetId || addingPresets.has(presetId)) return;
+      addingPresets.add(presetId);
+      lastSig.hubPresets = "";
+      renderHubPresets();
+      try {
+        await apiPost("/_local/api/hub/preset", { preset_id: presetId, probe: true });
+        const meta = (L.hubPresetMeta && L.hubPresetMeta[presetId]) || {};
+        showToast(L.toastPresetAdded(meta.label || presetId));
+        await Promise.all([refresh(false), loadHubPresets(false)]);
+        setTimeout(() => refresh(false), 3000);
+      } finally {
+        addingPresets.delete(presetId);
+        lastSig.hubPresets = "";
+        renderHubPresets();
+      }
+      return;
+    }
+
+    if (act === "open-hub-discover") { await openHubDiscover(); return; }
+    if (act === "hub-do-import") { await doHubImport(); return; }
+
+    if (act === "open-hub-add") {
+      setDlgErr("ha-err", "");
+      document.getElementById("ha-name").value = "";
+      document.getElementById("ha-cmd").value = "";
+      document.getElementById("ha-args").value = "";
+      document.getElementById("ha-cwd").value = "";
+      document.getElementById("ha-env").value = "";
+      document.getElementById("ha-json").value = "";
+      document.getElementById("ha-mode").value = "catalog";
+      document.getElementById("ha-ro").checked = false;
+      openModal("hub-add-dialog");
+      return;
+    }
+    if (act === "hub-do-upsert") { await doHubUpsert(); return; }
+
+    if (act === "hub-toggle-enable") {
+      const name = actEl.dataset.name;
+      const enabled = actEl.dataset.next === "true";
+      await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/toggle", { enabled });
+      showToast(L.toastHubUpdated);
+      refresh(false);
+      return;
+    }
+    if (act === "hub-set-mode") {
+      const name = actEl.dataset.name;
+      const mode = actEl.dataset.mode === "catalog" ? "catalog" : "direct";
+      await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/toggle", { mode });
+      showToast(L.toastHubUpdated);
+      refresh(false);
+      return;
+    }
+    if (act === "hub-toggle-ro") {
+      const name = actEl.dataset.name;
+      const read_only = actEl.dataset.next === "true";
+      await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/toggle", { read_only });
+      showToast(L.toastHubUpdated);
+      refresh(false);
+      return;
+    }
+    if (act === "hub-batch") {
+      const batchAct = actEl.dataset.batch || "optimize_smart";
+      actEl.disabled = true;
+      try {
+        const res = await apiPost("/_local/api/hub/batch", { action: batchAct });
+        if (batchAct === "refresh_all") {
+          showToast(L.toastHubRefreshAll(res.succeeded ?? 0, res.total ?? 0));
+        } else {
+          showToast(L.toastHubOptimized(res.changed_count ?? 0));
+        }
+        refresh(false);
+      } finally {
+        actEl.disabled = false;
+      }
+      return;
+    }
+    if (act === "hub-refresh") {
+      const name = actEl.dataset.name;
+      await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/refresh", {});
+      showToast(L.toastHubRefreshed(name));
+      refresh(false);
+      return;
+    }
+    if (act === "hub-delete") {
+      const name = actEl.dataset.name;
+      openConfirm(L.hubDelConfirmTitle(name), L.hubDelConfirmDesc, L.hubDelete, async () => {
+        await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/delete", {});
+        showToast(L.toastHubDeleted(name));
+        await refresh(false);
+        loadHubPresets(false);
+      });
+      return;
+    }
+
+    if (act === "proc-ctrlc") {
+      const id = actEl.dataset.id;
+      await apiPost("/_local/api/procs/" + encodeURIComponent(id) + "/write", { input: "", send_ctrl_c: true });
+      showToast(L.toastProcCtrlC);
+      refresh(false);
+      return;
+    }
+    if (act === "proc-stop") {
+      const id = actEl.dataset.id;
+      await apiPost("/_local/api/procs/" + encodeURIComponent(id) + "/stop", {});
+      showToast(L.toastProcStopped);
+      refresh(false);
+      return;
+    }
+    if (act === "copy-snippet") {
+      await copyText(buildConnectSnippet(connectTab));
+      showToast(L.toastCopiedSnippet);
+      return;
+    }
+
+    if (act === "job-log") {
+      await openJobLog(actEl.dataset.id);
+      return;
+    }
+
+    if (act === "job-log-copy") {
+      const txt = document.getElementById("job-log-pre").textContent || "";
+      await copyText(txt);
+      showToast(L.toastCopiedLog);
+      return;
+    }
+
+    if (act === "job-log-cancel" && activeJobLogId) {
+      await apiPost("/_local/api/jobs/" + encodeURIComponent(activeJobLogId) + "/cancel", {});
+      showToast(L.toastCancelled(activeJobLogId));
+      await fetchJobLogOnce(activeJobLogId, false);
+      refresh(false);
+      return;
+    }
+
+    if (act === "cancel-job") {
+      const id = actEl.dataset.id;
+      await apiPost("/_local/api/jobs/" + encodeURIComponent(id) + "/cancel", {});
+      showToast(L.toastCancelled(id));
+      refresh(false);
+      return;
+    }
+    if (act === "cp-diff") { await openCheckpointDiff(actEl.dataset.id); return; }
+    if (act === "cp-restore") { await triggerCheckpointRestore(actEl.dataset.id); return; }
+    if (act === "diff-trigger-restore" && activeDiffCpId) { await triggerCheckpointRestore(activeDiffCpId); return; }
+
+    // Built-in Memory & Collab Board Actions
+    if (act === "toggle-builtin-memory" || act === "disable-builtin-memory" || act === "enable-builtin-memory") {
+      const next = act === "disable-builtin-memory"
+        ? false
+        : (act === "enable-builtin-memory" ? true : !isBuiltinMemoryEnabled(latestData));
+      await apiPost("/_local/api/config", { builtin_memory_enabled: next });
+      showToast(next ? L.toastMemEnabledOn : L.toastMemEnabledOff);
+      memStale = true;
+      collabStale = true;
+      await refresh(false);
+      return;
+    }
+    if (act === "refresh-memory-view") {
+      memStale = true;
+      collabStale = true;
+      await refresh(true);
+      return;
+    }
+    if (act === "open-memory-add") {
+      openMemoryDialog("create", {});
+      return;
+    }
+    if (act === "save-memory-dialog") {
+      await saveMemoryDialog();
+      return;
+    }
+    if (act === "mem-export") {
+      await exportMemoryMarkdown();
+      return;
+    }
+    if (act === "mem-toggle-pin") {
+      const id = actEl.dataset.id;
+      const pinned = actEl.dataset.next === "true";
+      await apiPost("/_local/api/memory/" + encodeURIComponent(id) + "/pin", { pinned });
+      showToast(pinned ? L.toastMemPinned : L.toastMemUnpinned);
+      await Promise.all([loadMemory(false), refresh(false)]);
+      return;
+    }
+    if (act === "mem-promote") {
+      const id = actEl.dataset.id;
+      await apiPost("/_local/api/memory/" + encodeURIComponent(id) + "/promote", { pinned: true });
+      showToast(L.toastMemPromoted);
+      await Promise.all([loadMemory(false), refresh(false)]);
+      return;
+    }
+    if (act === "mem-edit") {
+      const id = actEl.dataset.id;
+      const item = memItems.find(it => String(it.id || "") === String(id));
+      if (item) openMemoryDialog("edit", item);
+      return;
+    }
+    if (act === "mem-delete") {
+      const id = actEl.dataset.id;
+      const item = memItems.find(it => String(it.id || "") === String(id));
+      const title = (item && item.title) || id;
+      openConfirm(L.memDelConfirmTitle(title), L.memDelConfirmDesc, L.memDeleteBtn, async () => {
+        await apiDelete("/_local/api/memory/" + encodeURIComponent(id));
+        showToast(L.toastMemDeleted);
+        await Promise.all([loadMemory(false), refresh(false)]);
+      });
+      return;
+    }
+    if (act === "lease-release") {
+      const lid = actEl.dataset.leaseId;
+      const pkey = actEl.dataset.pathKey || lid;
+      const owner = actEl.dataset.owner || "";
+      openConfirm(L.collabLeaseReleaseTitle(pkey), L.collabLeaseReleaseDesc(pkey, owner), L.collabLeaseReleaseBtn, async () => {
+        await apiPost("/_local/api/collab/leases/" + encodeURIComponent(lid) + "/release", {});
+        showToast(L.toastLeaseReleased);
+        await Promise.all([loadCollab(false), refresh(false)]);
+      });
+      return;
+    }
+    if (act === "collab-promote") {
+      const seq = Number(actEl.dataset.seq) || 0;
+      const post = collabPosts.find(p => Number(p.seq) === seq);
+      if (!post) return;
+      const bodyStr = String(post.body || "").trim();
+      const firstLine = bodyStr.split(/\r?\n/)[0].slice(0, 72);
+      const suggestedKind = (post.kind === "directive") ? "rule" : ((post.kind === "finding") ? "fact" : "decision");
+      openMemoryDialog("promote", {
+        seq,
+        scope: post.scope || "global",
+        kind: suggestedKind,
+        title: firstLine || ("Post #" + seq),
+        summary: "",
+        content: bodyStr,
+        pinned: true
+      });
+      return;
+    }
+    if (act === "copy-handoff-prompt") {
+      await copyText(buildHandoffPrompt());
+      showToast(L.toastHandoffCopied);
+      return;
+    }
+  } catch (e) {
+    if (act === "complete-onboarding") setDlgErr("ob-err", e.message);
+    else showToast(L.toastErr(e.message));
+  }
+});
+
+// Input & Form Handlers
+document.getElementById("audit-search").addEventListener("input", renderAuditOnly);
+document.getElementById("fp-filter-input").addEventListener("input", renderFolderList);
+document.getElementById("fp-path-input").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    loadFolderPath(ev.target.value.trim());
+  }
+});
+
+["identity-node-input", "identity-node-id-input", "identity-public-key-input"].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) {
+    el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        const btn = document.getElementById("btn-identity-add");
+        if (btn) btn.click();
+      }
+    });
+  }
+});
+
+const memSearchInput = document.getElementById("mem-search");
+if (memSearchInput) {
+  memSearchInput.addEventListener("input", () => {
+    clearTimeout(memSearchTimer);
+    memSearchTimer = setTimeout(() => { loadMemory(false); }, 250);
+  });
+}
+["mem-filter-scope", "mem-filter-kind", "mem-filter-pinned"].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("change", () => { loadMemory(false); });
+});
+
+const collabFilterKindEl = document.getElementById("collab-filter-kind");
+if (collabFilterKindEl) {
+  collabFilterKindEl.addEventListener("change", () => { loadCollab(false); });
+}
+
+// Preserve Human Overseer quick-post draft across refreshes
+const collabForm = document.getElementById("collab-post-form");
+if (collabForm) {
+  const syncBoardDraft = () => {
+    const s = document.getElementById("collab-post-scope");
+    const t = document.getElementById("collab-post-thread");
+    const k = document.getElementById("collab-post-kind");
+    const to = document.getElementById("collab-post-to");
+    const b = document.getElementById("collab-post-body");
+    if (s) boardDraft.scope = s.value;
+    if (t) boardDraft.thread_id = t.value;
+    if (k) boardDraft.kind = k.value;
+    if (to) boardDraft.to_author = to.value;
+    if (b) boardDraft.body = b.value;
+  };
+  collabForm.addEventListener("input", syncBoardDraft);
+  collabForm.addEventListener("change", syncBoardDraft);
+  collabForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try {
+      await submitCollabPost();
+    } catch (e) {
+      showToast(tr().toastErr(e.message));
+    }
+  });
+  const bodyTa = document.getElementById("collab-post-body");
+  if (bodyTa) {
+    bodyTa.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        collabForm.requestSubmit();
+      }
+    });
+  }
+}
+
+document.addEventListener("input", (ev) => {
+  const inp = ev.target.closest("[data-proc-input]");
+  if (inp) setCappedMap(procDrafts, inp.dataset.procInput, inp.value, MAX_PROC_DRAFTS);
+});
+
+document.addEventListener("submit", async (ev) => {
+  const form = ev.target.closest("[data-proc-form]");
+  if (!form) return;
+  ev.preventDefault();
+  const id = form.dataset.procForm;
+  const inp = form.querySelector("[data-proc-input]");
+  if (!inp) return;
+  const val = inp.value;
+  try {
+    await apiPost("/_local/api/procs/" + encodeURIComponent(id) + "/write", { input: val + "\n", send_ctrl_c: false });
+    inp.value = "";
+    setCappedMap(procDrafts, id, "", MAX_PROC_DRAFTS);
+    showToast(tr().toastProcSent);
+    refresh(false);
+  } catch (e) {
+    showToast(tr().toastErr(e.message));
+  }
+});
+
+// Track <details> open states across polls (bounded)
+document.addEventListener("toggle", (ev) => {
+  const el = ev.target;
+  if (!(el instanceof HTMLDetailsElement)) return;
+  if (el.dataset.jobId) {
+    if (el.open) addCappedSet(openJobIds, el.dataset.jobId, MAX_OPEN_JOBS);
+    else openJobIds.delete(el.dataset.jobId);
+  }
+  if (el.dataset.auditKey) {
+    if (el.open) addCappedSet(openAuditKeys, el.dataset.auditKey, MAX_OPEN_AUDIT);
+    else openAuditKeys.delete(el.dataset.auditKey);
+  }
+  if (el.dataset.memDetailId) {
+    if (el.open) addCappedSet(openMemIds, el.dataset.memDetailId, MAX_OPEN_MEM);
+    else openMemIds.delete(el.dataset.memDetailId);
+  }
+}, true);
+
+// Cross-tab Sync & Smart Visibility/Dialog-Aware Polling
+window.addEventListener("storage", (ev) => {
+  if (ev.key === "signet-theme") applyTheme(ev.newValue || "light", false);
+  if (ev.key === "signet-lang") {
+    currentLang = (ev.newValue === "en") ? "en" : "zh";
+    resetSigs();
+    applyStaticLabels();
+    if (latestData) render(latestData);
+    renderHubPresets();
+    renderMemoryList();
+    renderCollabLeases();
+    renderCollabThreads();
+    renderCollabPosts();
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !document.querySelector("dialog[open]")) {
+    refresh(false);
+  }
+});
+
+function syncVisionDialogFields() {
+  const provEl = document.getElementById("vdlg-provider");
+  const prov = provEl ? provEl.value : "off";
+  const apiFields = document.getElementById("vdlg-api-fields");
+  const autoWrap = document.getElementById("vdlg-auto-wrap");
+  const urlEl = document.getElementById("vdlg-url");
+  const modelEl = document.getElementById("vdlg-model");
+  if (apiFields) apiFields.hidden = (prov !== "gemini" && prov !== "openai");
+  if (autoWrap) autoWrap.hidden = (prov === "off");
+  if (urlEl) {
+    urlEl.placeholder = prov === "gemini"
+      ? "https://generativelanguage.googleapis.com/v1beta"
+      : "http://127.0.0.1:11434/v1";
+  }
+  if (modelEl) {
+    modelEl.placeholder = prov === "gemini" ? "gemini-2.5-flash" : "qwen2.5vl:7b";
+  }
+}
+
+const visionProvSelect = document.getElementById("vdlg-provider");
+if (visionProvSelect) {
+  visionProvSelect.addEventListener("change", syncVisionDialogFields);
+}
+
+wireAllDialogs();
+applyTheme(document.documentElement.dataset.theme || "light", false);
+applyStaticLabels();
+syncVisibleView();
+syncMemorySubTabUI();
+refresh(false);
+if (currentView === "hub") {
+  loadHubPresets(false);
+}
+if (currentView === "memory") {
+  ensureMemoryViewLoaded();
+}
+setInterval(() => {
+  if (document.hidden || document.querySelector("dialog[open]")) return;
+  tickLeaseCountdowns();
+  refresh(false);
+}, 2000);

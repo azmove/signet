@@ -1,0 +1,15 @@
+{
+  "_note": "Example allowlist for Signet with fictional nodes. Real public keys go in ~/.signet/allowlist.json on the Mac (NOT in this repo). Never commit private keys. Generate one Ed25519 keypair per node (scripts/signet-sign.py keygen) and paste its base64 public key into the real allowlist.",
+  "nodes": [
+    {
+      "node": "laptop.example.ts.net",
+      "node_id": "nExample00000001CNTRL",
+      "public_key": "<base64 Ed25519 public key for this node>"
+    },
+    {
+      "node": "phone.example.ts.net",
+      "node_id": "nExample00000002CNTRL",
+      "public_key": "<base64 Ed25519 public key for this node>"
+    }
+  ]
+}
