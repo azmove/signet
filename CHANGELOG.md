@@ -10,8 +10,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.0.0] - 2026-12-12
 
+First release of Signet as a standalone project.
+
+### Security
+- **Tailscale identity + Ed25519 request signatures are the only authentication path.** Every request must come from an allowlisted tailnet node (`tailscale whois` on the source IP) and carry `X-Signet-Node` / `X-Signet-Timestamp` / `X-Signet-Signature` over `METHOD\nPATH(?query)\nTIMESTAMP\nsha256hex(body)`, with a 60-second window.
+- Removed OAuth, bearer tokens, the master gateway token, and pairing codes entirely.
+- Replay protection: verified signatures are cached until their window ends; the cache is fail-closed (per-node 2,500 / global 10,000 entries, `503` when full) instead of evicting still-valid entries.
+- Signatures cover the query string; signature verification runs before `whois`; strict timestamp format (`^[0-9]{1,12}$`).
+- The `tailscale` binary is resolved once at startup instead of from `PATH` on every request.
+- Internal tool dispatch is re-checked against the allowlist by source IP; no stored identity is trusted.
+
 ### Changed
+- launchd is the single supervisor: the LaunchAgent runs `signet supervise` (execs `ctl.py run`) with `KeepAlive` and `ExitTimeOut=30`; `signet restart` / `signet stop` use `launchctl kickstart -k` / `bootout`; ctl holds a flock (`state/signet.lock`) so only one instance runs; `tailscale serve` is ensured at startup when `SIGNET_TAILSCALE_SERVE=1`.
+- Allowlist hot-reload keys on `(mtime_ns, ctime_ns, size, inode)` with a racy re-read window, so a revocation written within the same mtime tick is never missed.
+- English documentation by default (`README.md`, `docs/*.md`) with Simplified Chinese translations (`README.zh-CN.md`, `docs/*.zh-CN.md`); added `docs/connect-hark.md`.
 - Renamed the GemBridge fork to **Signet**: package `gateway/` -> `signet/`, `task_gateway.py` -> `server.py`, `task_gateway_ctl.py` -> `ctl.py`, binary/package `gembridge` -> `signet`, `TASK_GATEWAY_*`/`LAGK_*` -> `SIGNET_*`, `X-GemBridge-*` -> `X-Signet-*`, config home `~/.local-agent-gateway` -> `~/.signet`, and `gateway.env` -> `signet.env`.
+
+### Fixed
+- Graceful shutdown: the server honours SIGTERM (shutdown event set at signal time, 3-second graceful window) instead of being SIGKILLed on every restart.
+- ctl no longer deadlocks reaping the server on SIGTERM (the handler waited on `Popen` while the main thread held its wait lock); restarts now take about one second.
+- `signet service install` waits for `launchctl bootout` to finish and retries bootstrap, fixing `Bootstrap failed: 5` that left the gateway down.
+- Orphaned server processes from a previous ctl are reclaimed at startup; legacy `signet_<port>.lock` files are cleaned up.
+- PID-file races: atomic writes, no deletion on torn reads, and never deleting the PID file while the recorded server is alive or still answers `/health`.
 
 ## [0.9.7] - 2026-12-10
 
