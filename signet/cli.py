@@ -436,6 +436,17 @@ def _cleanup_pid_file(pid_file: Path | None, *, expected_server_pid: int | None)
                 pass
             except (PermissionError, OSError):
                 return
+        # Dual-spawn race: `signet restart` spawns ctl directly while the
+        # launchd start.sh loop also runs `signet up`; the loser overwrites
+        # the pid file with its own dead child, then cleanup would delete
+        # the winner's pid file. If the gateway answers health, it is
+        # running under someone - never delete its pid file.
+        try:
+            port = int(data.get("port") or 8787)
+        except (TypeError, ValueError):
+            port = 8787
+        if _probe_port_state(port) == "signet":
+            return
     except Exception:
         # Torn/partial read (concurrent non-atomic writer) or unreadable file:
         # never delete on uncertainty, or a healthy gateway loses its pid file.
