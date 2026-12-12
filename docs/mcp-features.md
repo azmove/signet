@@ -1,5 +1,7 @@
 # Mac Studio MCP 功能列表
 
+中文 | [English](mcp-features.en.md)
+
 > 生成时间：2026-12-10；更新时间：2026-12-12（Signet 改名）
 > 网关：`https://mac-studio.example.ts.net/mcp`（Signet 1.0.0，独立项目）
 > 工作区：`~/muse`（macOS，Power 模式，允许 shell）
@@ -63,7 +65,7 @@
 - **shell 不受工作区限制**：`shell_exec`、`exec_tool`、`job_submit` 以本机 macOS 用户（uid 501）身份运行，可读写整个 home 目录、系统文件，访问内网；`sudo` 仍需 Mac 密码，不是 root。白名单节点的私钥等于本机账号的完整权限。
 - 文件读取单次最多 800 行、单个文件 10 MiB，写入最多 2 MiB。
 - 同步命令最多 30 秒，异步任务最多 600 秒，最多 3 个并发任务、20 个排队任务。
-- Mac Studio 需开机且 Tailscale 在线才能访问；Muse 经 Tailscale 内网隧道连接。
+- Mac Studio 需开机且 Tailscale 在线才能访问；Muse 和 Hark 都经 Tailscale 内网连接。
 - 网关由 launchd 唯一托管（任务 `com.azmove.signet` 直接运行 ctl），重启用 `signet restart`（内部走 `launchctl kickstart -k`）；不要手动再起一个 `signet up` 或游离 ctl（单实例锁会拒绝第二个 ctl）。
 - 重启网关请用 `--tunnel none`，不要用 `--tunnel funnel` 或默认 auto（auto 在 Funnel 失效时可能悄悄改走公网 Cloudflare 隧道）。
 

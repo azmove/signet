@@ -1,5 +1,7 @@
 # Muse 连接 Mac 本地目录
 
+中文 | [English](connect-muse.en.md)
+
 ## 连接方案
 
 Muse 云端通过 Tailscale 内网连接本机 Signet 的远程 MCP，从而访问指定目录。2026-12-10 起已关闭 Tailscale Funnel，改为 `tailscale serve`，只有加入同一 Tailscale 网络的设备能访问，公网无法访问。
@@ -10,7 +12,7 @@ Muse 云端通过 Tailscale 内网连接本机 Signet 的远程 MCP，从而访�
 - MCP 地址：`https://mac-studio.example.ts.net/mcp`（地址不变）
 - 本机管理界面：<http://127.0.0.1:8787/ui>
 - 当前权限：Power，可读写文件并执行命令。
-- 当前启动方式：开机自启，launchd 是唯一监督者（LaunchAgent `com.azmove.signet` 直接运行 `ctl.py run --home ~/.signet`，网关退出自动拉起）；换代码后手动重启用 `signet restart`（见下）。
+- 当前启动方式：开机自启，launchd 是唯一监督者（LaunchAgent `com.azmove.signet` 运行 `signet supervise --home ~/.signet`，它直接 exec 成 `ctl.py run`，网关退出自动拉起）；换代码后手动重启用 `signet restart`（见下）。
 - 运行中的网关：Signet 1.0.0，从仓库根目录 `uv tool install --force --reinstall .` 安装。独立项目，不依赖上游（致谢见 README 末尾，许可证见 LICENSE）。
 - 白名单：`~/.signet/allowlist.json`，目前有 Muse 虚拟机和 Hark 沙箱两台（Hark 的接入见 [connect-hark.md](connect-hark.md)）；改白名单不用重启，自动重载。
 

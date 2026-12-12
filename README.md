@@ -67,9 +67,9 @@ python3 scripts/signet-sign.py pubkey <私钥文件>   # 查看已有私钥的�
 - `scripts/stop.sh` — bootout LaunchAgent 任务停止网关（保留 serve 配置）
 - `allowlist.json.example` — 白名单格式示例
 - `tests/` — 测试（`tests/test_ts_identity.py` 是身份鉴权的）
-- `docs/connect-muse.md` — Muse 连接、启动、排错完整说明
-- `docs/connect-hark.md` — Hark（云端沙箱，用户态 Tailscale + SOCKS5）接入说明
-- `docs/mcp-features.md` — 24 个工具的功能列表与权限说明
+- `docs/connect-muse.md` — Muse 连接、启动、排错完整说明（英文版 `docs/connect-muse.en.md`）
+- `docs/connect-hark.md` — Hark（云端沙箱，用户态 Tailscale + SOCKS5）接入说明（英文版 `docs/connect-hark.en.md`）
+- `docs/mcp-features.md` — 24 个工具的功能列表与权限说明（英文版 `docs/mcp-features.en.md`）
 - `templates/`、`native/`、`init.py`、`AGENTS.md`、`CHANGELOG.md`、`SECURITY.md` — 项目文件
 
 ## 回滚

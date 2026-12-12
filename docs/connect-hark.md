@@ -1,5 +1,7 @@
 # Hark 连接 Mac 本地目录
 
+中文 | [English](connect-hark.en.md)
+
 ## 连接方案
 
 Hark 运行在云端沙箱里，通过 Tailscale 内网访问本机 Signet 的远程 MCP，用法和 Muse 一样：只走 tailnet，不开 Funnel，公网访问不到。鉴权同样是 **Tailscale 身份 + Ed25519 请求签名**，没有长期 token，也不用配对和刷新。
