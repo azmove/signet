@@ -16,11 +16,13 @@ authors = [
 keywords = [
     "mcp",
     "model-context-protocol",
-    "claude",
-        "tailscale",
+    "tailscale",
     "ed25519",
-    "signet",
-    "ai-agent",
+    "ai-agents",
+    "mcp-server",
+    "zero-trust",
+    "macos",
+    "python",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
