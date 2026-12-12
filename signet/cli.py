@@ -420,6 +420,18 @@ def _cleanup_pid_file(pid_file: Path | None, *, expected_server_pid: int | None)
         sup_pid = int(data.get("supervisor_pid") or 0)
         if sup_pid and sup_pid != os.getpid():
             return
+        # Last-writer race: if cli_up wrote the file after ctl, supervisor_pid
+        # is ours, but the gateway still runs under ctl. Never delete the pid
+        # file while the recorded server is alive.
+        srv_pid = int(data.get("server_pid") or 0)
+        if srv_pid > 0:
+            try:
+                os.kill(srv_pid, 0)
+                return
+            except ProcessLookupError:
+                pass
+            except (PermissionError, OSError):
+                return
     except Exception:
         pass
     try:
