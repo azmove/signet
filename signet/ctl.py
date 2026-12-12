@@ -629,10 +629,12 @@ def run_forever(ctx: CtlContext) -> None:
         while not stopping:
             t_start = time.monotonic()
             current_proc = _spawn_gateway(ctx, child_env, h_job, lg)
-            ctx.pid_file.write_text(
+            _pid_tmp = ctx.pid_file.with_suffix(".pid.tmp")
+            _pid_tmp.write_text(
                 json.dumps({"supervisor_pid": os.getpid(), "server_pid": current_proc.pid, "port": ctx.bind_port}),
                 encoding="utf-8",
             )
+            os.replace(_pid_tmp, ctx.pid_file)
             lg.info("Started server.py PID=%d (port=%d)", current_proc.pid, ctx.bind_port)
             rc = current_proc.wait()
             if stopping:

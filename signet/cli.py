@@ -405,7 +405,9 @@ def _write_pid_file(home_dir: Path, *, server_pid: int, port: int, tunnel_pid: i
         "launcher": "cli_up",
         "tunnel_pid": int(tunnel_pid),
     }
-    pid_file.write_text(json.dumps(payload), encoding="utf-8")
+    tmp = pid_file.with_suffix(".pid.tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, pid_file)
     return pid_file
 
 
@@ -435,7 +437,9 @@ def _cleanup_pid_file(pid_file: Path | None, *, expected_server_pid: int | None)
             except (PermissionError, OSError):
                 return
     except Exception:
-        pass
+        # Torn/partial read (concurrent non-atomic writer) or unreadable file:
+        # never delete on uncertainty, or a healthy gateway loses its pid file.
+        return
     try:
         pid_file.unlink(missing_ok=True)
     except OSError:
