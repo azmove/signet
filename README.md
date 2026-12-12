@@ -37,6 +37,8 @@
 
 Signet exposes a local workspace to AI agents over the [Model Context Protocol](https://modelcontextprotocol.io). Agents can read and edit files, search code, and run tools on the host — but only from machines on your Tailscale network that you have explicitly allowlisted, and only with requests signed by that machine's private key.
 
+> **Up and running in three steps:** install Signet on the machine you want to share, join your AI's machine to the same tailnet, and add its public key to the allowlist. That's it — your AI is connected, with no tokens to manage or rotate.
+
 Signet is a standalone project with its own repository, name, version, and authentication model. It has no runtime or build-time dependency on any upstream project.
 
 | | |
