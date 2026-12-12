@@ -11,7 +11,7 @@ Replaces OAuth 2.1 + master-token Bearer auth (see redesign plan
   node name / node ID / user.
 - The node must be in the allowlist file.
 - The request must also carry an Ed25519 signature over a canonical
-  string (method + path + timestamp + body SHA-256), verifiable against
+  string (method + path/query + timestamp + body SHA-256), verifiable against
   the public key registered for that node in the allowlist. This closes
   the X-Forwarded-For spoofing hole: any local process that can reach
   127.0.0.1:8787 could otherwise forge an XFF header and impersonate
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import json
 import re
 import subprocess
@@ -42,6 +43,7 @@ HEADER_TIMESTAMP = "x-signet-timestamp"
 HEADER_SIGNATURE = "x-signet-signature"
 
 SIGNATURE_MAX_SKEW_S = 60
+REPLAY_CACHE_MAX_ENTRIES = 10_000
 WHOIS_TIMEOUT_S = 5.0
 WHOIS_CACHE_TTL_S = 300.0
 WHOIS_NEGATIVE_TTL_S = 60.0
@@ -50,7 +52,12 @@ _NODE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 def canonical_string(method: str, path: str, timestamp: int, body: bytes) -> bytes:
-    """Canonical string covered by the Ed25519 signature."""
+    """Canonical string covered by the Ed25519 signature.
+
+    ``path`` is the request target path, including ``?query`` when a query
+    string is present.  Requests without a query therefore retain the exact
+    pre-query-coverage canonical form.
+    """
     body_hash = hashlib.sha256(body or b"").hexdigest()
     return f"{method.upper()}\n{path}\n{timestamp}\n{body_hash}".encode("ascii")
 
@@ -89,6 +96,85 @@ def verify_signature(public_key_b64: str, canonical: bytes, signature_b64: str) 
         return True
     except Exception:
         return False
+
+
+class ReplayCache:
+    """Thread-safe cache of fully verified signatures.
+
+    A signature is retained through the end of its timestamp validity
+    window (``signed_timestamp + SIGNATURE_MAX_SKEW_S``, inclusive), so an
+    identical signed request cannot be replayed while it would otherwise
+    still pass the timestamp check.  Expired entries are pruned on use;
+    when the size cap is reached, expired entries go first and then the
+    entry expiring soonest.
+    """
+
+    def __init__(self, max_entries: int = REPLAY_CACHE_MAX_ENTRIES) -> None:
+        if max_entries <= 0:
+            raise ValueError("max_entries must be positive")
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, bytes], float] = {}
+        self._expiry_heap: list[tuple[float, int, tuple[str, bytes]]] = []
+        self._seq = 0
+
+    def _prune_locked(self, now: float) -> None:
+        # Expiry is inclusive: at now == expires_at the signed timestamp is
+        # still within the accepted skew window, so keep the entry.
+        while self._expiry_heap and self._expiry_heap[0][0] < now:
+            expires_at, _seq, key = heapq.heappop(self._expiry_heap)
+            if self._entries.get(key) == expires_at:
+                del self._entries[key]
+
+    def prune(self, now: float) -> None:
+        """Drop entries whose validity window has ended."""
+        with self._lock:
+            self._prune_locked(now)
+
+    def check_and_record(
+        self, node: str, signature: bytes, expires_at: float, now: float
+    ) -> bool:
+        """Atomically record a verified signature.
+
+        Returns True for a first use, False if this exact (node, signature)
+        was already recorded and has not expired (a replay).
+        """
+        key = (node, signature)
+        with self._lock:
+            self._prune_locked(now)
+            if key in self._entries:
+                return False
+            while len(self._entries) >= self.max_entries:
+                evicted = False
+                while self._expiry_heap:
+                    old_expiry, _seq, old_key = heapq.heappop(self._expiry_heap)
+                    if self._entries.get(old_key) == old_expiry:
+                        del self._entries[old_key]
+                        evicted = True
+                        break
+                if not evicted:
+                    break
+            self._entries[key] = expires_at
+            self._seq += 1
+            heapq.heappush(self._expiry_heap, (expires_at, self._seq, key))
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._expiry_heap.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+_REPLAY_CACHE = ReplayCache()
+
+
+def clear_replay_cache() -> None:
+    """Test helper: drop all recorded verified signatures."""
+    _REPLAY_CACHE.clear()
 
 
 class Allowlist:
@@ -217,7 +303,9 @@ def clear_whois_cache() -> None:
 def _header(headers: Any, name: str) -> str:
     """Case-insensitive header lookup over Starlette Headers or a plain dict."""
     try:
-        return (headers.get(name) or "").strip()
+        value = (headers.get(name) or "").strip()
+        if value:
+            return value
     except Exception:
         pass
     lowered = {str(k).lower(): v for k, v in dict(headers).items()}
@@ -240,14 +328,20 @@ def verify_tailscale_request(
     headers: Any,
     ip: str,
     body: bytes,
+    *,
+    now: float | None = None,
+    replay_cache: ReplayCache | None = None,
 ) -> tuple[str | None, str]:
     """Verify a Tailscale-identity signed request.
 
+    ``path`` must include ``?query`` when the request has a query string.
     Returns (node_name, "ok") on success, else (None, reason) where reason
     is one of: missing_identity_headers, bad_timestamp, stale_timestamp,
     node_not_allowlisted, whois_failed, whois_node_mismatch,
-    bad_signature, signing_unavailable.
+    bad_signature, signing_unavailable, replay.
     """
+    current_time = time.time() if now is None else now
+    cache = _REPLAY_CACHE if replay_cache is None else replay_cache
     node = _header(headers, HEADER_NODE)
     ts_raw = _header(headers, HEADER_TIMESTAMP)
     sig = _header(headers, HEADER_SIGNATURE)
@@ -259,8 +353,9 @@ def verify_tailscale_request(
         ts = int(ts_raw)
     except ValueError:
         return None, "bad_timestamp"
-    if abs(int(time.time()) - ts) > SIGNATURE_MAX_SKEW_S:
+    if abs(int(current_time) - ts) > SIGNATURE_MAX_SKEW_S:
         return None, "stale_timestamp"
+    cache.prune(current_time)
     entry = allowlist.lookup(node)
     if entry is None:
         return None, "node_not_allowlisted"
@@ -279,4 +374,15 @@ def verify_tailscale_request(
     canonical = canonical_string(method, path, ts, body)
     if not verify_signature(public_key, canonical, sig):
         return None, "bad_signature"
+    try:
+        raw_sig = base64.b64decode(sig, validate=True)
+    except Exception:
+        return None, "bad_signature"
+    # Only fully verified signatures are recorded, so failed attempts cannot
+    # poison the cache against the legitimate request.  The atomic
+    # check-and-record also closes the concurrent-replay race.
+    if not cache.check_and_record(
+        node, raw_sig, ts + SIGNATURE_MAX_SKEW_S, current_time
+    ):
+        return None, "replay"
     return node, "ok"

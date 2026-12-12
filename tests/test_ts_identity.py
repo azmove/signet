@@ -4,7 +4,8 @@ Covers the redesign plan's middleware contract:
 - allowlisted node + valid Ed25519 signature + matching whois -> 200, 24 tools
 - non-allowlisted node -> 403
 - bad signature -> 403
-- stale / replayed timestamp -> 403
+- stale timestamp -> 403; identical signed request replayed -> 403
+- query string is covered by the signature; tampering -> 403
 - missing identity headers -> 401
 - X-Forwarded-For spoof from a non-loopback peer -> denied
 - whois failure -> denied
@@ -198,10 +199,12 @@ class TestTsIdentity(unittest.TestCase):
         self._orig_run_whois = ts_identity._run_whois
         ts_identity._run_whois = _fake_run_whois  # type: ignore[assignment]
         ts_identity.clear_whois_cache()
+        ts_identity.clear_replay_cache()
 
     def tearDown(self) -> None:
         ts_identity._run_whois = self._orig_run_whois  # type: ignore[assignment]
         ts_identity.clear_whois_cache()
+        ts_identity.clear_replay_cache()
         self._td.cleanup()
 
     def _make_app(self, **flag_overrides: str) -> Starlette:
@@ -221,7 +224,7 @@ class TestTsIdentity(unittest.TestCase):
         env.update(flag_overrides)
         return server.create_app(home_dir=self.home, env_overrides=env)
 
-    def _mcp_initialize(self, app, headers, *, client=("127.0.0.1", 54321)):
+    def _mcp_initialize(self, app, headers, *, client=("127.0.0.1", 54321), query=""):
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -230,7 +233,9 @@ class TestTsIdentity(unittest.TestCase):
         }
         body = json.dumps(payload).encode("utf-8")
         return asyncio.run(
-            _asgi_request(app, "POST", "/mcp", body=body, headers=headers, client=client)
+            _asgi_request(
+                app, "POST", "/mcp", body=body, headers=headers, query=query, client=client
+            )
         )
 
     def _signed_initialize(self, app, *, node=NODE_A, key=None, ip=IP_A,
@@ -306,6 +311,104 @@ class TestTsIdentity(unittest.TestCase):
             app, timestamp=int(time.time()) - 300
         )
         self.assertEqual(status, 403, raw[:300])
+
+    def test_replayed_identical_request_rejected_then_fresh_timestamp_ok(self) -> None:
+        app = self._make_app()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        ts = int(time.time())
+        headers = _signed_headers(self.key_a, NODE_A, "POST", "/mcp", body, timestamp=ts)
+        headers["X-Forwarded-For"] = IP_A
+
+        status, _h, raw = self._mcp_initialize(app, headers)
+        self.assertEqual(status, 200, raw[:300])
+        # Byte-identical replay inside the 60s window is rejected.
+        status, _h, raw = self._mcp_initialize(app, headers)
+        self.assertEqual(status, 403, raw[:300])
+        # The same body re-signed with a fresh timestamp is a new request.
+        fresh = _signed_headers(
+            self.key_a, NODE_A, "POST", "/mcp", body, timestamp=ts + 1
+        )
+        fresh["X-Forwarded-For"] = IP_A
+        status, _h, raw = self._mcp_initialize(app, fresh)
+        self.assertEqual(status, 200, raw[:300])
+
+    def test_failed_signature_does_not_poison_replay_cache(self) -> None:
+        app = self._make_app()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        headers = _signed_headers(self.key_a, NODE_A, "POST", "/mcp", body)
+        headers["X-Forwarded-For"] = IP_A
+        tampered = json.dumps({**payload, "id": 2}).encode("utf-8")
+        status, _h, raw = asyncio.run(
+            _asgi_request(app, "POST", "/mcp", body=tampered, headers=headers)
+        )
+        self.assertEqual(status, 403, raw[:300])
+        # The legitimate request carrying that signature still passes.
+        status, _h, raw = self._mcp_initialize(app, headers)
+        self.assertEqual(status, 200, raw[:300])
+
+    def test_query_string_covered_by_signature(self) -> None:
+        app = self._make_app()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        headers = _signed_headers(self.key_a, NODE_A, "POST", "/mcp?a=1", body)
+        headers["X-Forwarded-For"] = IP_A
+        # Tampered query: signature was made over /mcp?a=1, not /mcp?a=2.
+        status, _h, raw = self._mcp_initialize(app, headers, query="a=2")
+        self.assertEqual(status, 403, raw[:300])
+        # The query as signed passes (and the failed attempt did not
+        # consume the signature).
+        status, _h, raw = self._mcp_initialize(app, headers, query="a=1")
+        self.assertEqual(status, 200, raw[:300])
+
+    def test_replay_reason_and_window_boundary(self) -> None:
+        allowlist = ts_identity.Allowlist(self.allowlist_path)
+        body = b"{}"
+        ts = 1_700_000_000
+        headers = _signed_headers(self.key_a, NODE_A, "POST", "/mcp", body, timestamp=ts)
+        node, reason = ts_identity.verify_tailscale_request(
+            allowlist, "POST", "/mcp", headers, IP_A, body, now=float(ts)
+        )
+        self.assertEqual((node, reason), (NODE_A, "ok"))
+        # Still inside the inclusive 60s window: replay, not stale.
+        node, reason = ts_identity.verify_tailscale_request(
+            allowlist, "POST", "/mcp", headers, IP_A, body, now=float(ts + 60)
+        )
+        self.assertEqual((node, reason), (None, "replay"))
+        # Past the window the timestamp itself is stale.
+        node, reason = ts_identity.verify_tailscale_request(
+            allowlist, "POST", "/mcp", headers, IP_A, body, now=float(ts + 61)
+        )
+        self.assertEqual((node, reason), (None, "stale_timestamp"))
+
+    def test_replay_cache_expiry_and_cap(self) -> None:
+        cache = ts_identity.ReplayCache(max_entries=2)
+        sig = b"x" * 64
+        self.assertTrue(cache.check_and_record(NODE_A, sig, expires_at=100.0, now=50.0))
+        self.assertFalse(cache.check_and_record(NODE_A, sig, expires_at=100.0, now=100.0))
+        # After the validity window the entry expires and can be recorded again.
+        self.assertTrue(cache.check_and_record(NODE_A, sig, expires_at=200.0, now=100.001))
+        self.assertTrue(cache.check_and_record(NODE_A, b"y" * 64, expires_at=300.0, now=101.0))
+        # Cap: recording a third unexpired signature evicts the soonest-expiring.
+        self.assertTrue(cache.check_and_record(NODE_A, b"z" * 64, expires_at=400.0, now=102.0))
+        self.assertEqual(len(cache), 2)
+        self.assertTrue(cache.check_and_record(NODE_A, sig, expires_at=500.0, now=103.0))
 
     def test_missing_identity_headers_401(self) -> None:
         app = self._make_app()

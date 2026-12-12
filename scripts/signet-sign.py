@@ -13,7 +13,8 @@ Usage:
       never use test keys in production.
 
 The signature covers: METHOD + "\\n" + PATH + "\\n" + TIMESTAMP + "\\n" +
-SHA-256 hex of the exact request body bytes.
+SHA-256 hex of the exact request body bytes. PATH includes "?query" when
+the URL has a query string.
 """
 from __future__ import annotations
 
@@ -75,7 +76,10 @@ def _cmd_call(args: argparse.Namespace) -> int:
 
     key = _load_private_key(Path(args.keyfile))
     body = Path(args.body_file).read_bytes()
-    path = urlparse(args.url).path or "/"
+    parsed = urlparse(args.url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
     ts = int(time.time())
     sig = ts_identity.sign_request(key, "POST", path, ts, body)
     curl = [

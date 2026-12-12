@@ -633,6 +633,12 @@ def get_caller_identity(request: Request) -> CallerIdentity:
     )
 
 
+def _signed_path(request: Request) -> str:
+    """Request target covered by the signature: path plus query, if any."""
+    query = request.url.query
+    return f"{request.url.path}?{query}" if query else request.url.path
+
+
 def _authenticate_tailscale(ctx, method, path, headers, ip, body):
     """Tailscale-identity verification. Returns (CallerIdentity|None, reason)."""
     allowlist = getattr(ctx, "ts_allowlist", None)
@@ -758,7 +764,7 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
             pass
         body = await request.body()
         ident, reason = await _authenticate_tailscale_async(
-            ctx, request.method, request.url.path, dict(request.headers), ip, body
+            ctx, request.method, _signed_path(request), dict(request.headers), ip, body
         )
         if ident is not None:
             _attach_caller_identity(request, ident)
@@ -857,7 +863,7 @@ def _check_auth(ctx: GatewayContext, request: Request) -> tuple[bool, JSONRespon
         clen = (request.headers.get("content-length") or "").strip()
         if request.method in ("GET", "HEAD", "DELETE") and clen in ("", "0"):
             ident, reason = _authenticate_tailscale(
-                ctx, request.method, request.url.path, dict(request.headers), ip, b""
+                ctx, request.method, _signed_path(request), dict(request.headers), ip, b""
             )
             if ident is not None:
                 _attach_caller_identity(request, ident)
