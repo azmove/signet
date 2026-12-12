@@ -675,11 +675,49 @@ def run_forever(ctx: CtlContext) -> None:
         _release_singleton(lock)
 
 
+def _discover_signet_pids() -> tuple[list[int], list[int]]:
+    """Find (supervisor, server) PIDs by verified command line (POSIX pgrep)."""
+    sup: list[int] = []
+    srv: list[int] = []
+    if IS_WIN:
+        return sup, srv
+    for pattern, script, bucket in (
+        ("signet/ctl.py run", "ctl.py", sup),
+        ("signet/server.py", "server.py", srv),
+    ):
+        try:
+            out = subprocess.run(
+                ["pgrep", "-f", pattern], capture_output=True, text=True, timeout=5
+            ).stdout
+        except Exception:
+            continue
+        for tok in out.split():
+            try:
+                pid = int(tok)
+            except ValueError:
+                continue
+            if pid != os.getpid() and _pid_alive(pid) and _pid_is_signet(pid, script):
+                bucket.append(pid)
+    return sup, srv
+
+
 def stop(ctx: CtlContext) -> None:
     singleton_held = _is_singleton_held(ctx)
     if not ctx.pid_file.exists():
         code = _http_code(ctx.local_health)
         if code == 200:
+            # Pid file lost (e.g. deleted by an exiting `signet up`) while the
+            # gateway still runs: discover and stop the verified processes
+            # instead of failing, so `signet restart` always works.
+            sup_pids, srv_pids = _discover_signet_pids()
+            if sup_pids or srv_pids:
+                for pid in sup_pids:
+                    _terminate_verified_pid(pid, wait_s=5.0, use_pgid=False)
+                for pid in srv_pids:
+                    if _pid_alive(pid):
+                        _terminate_verified_pid(pid, wait_s=3.0, use_pgid=True)
+                print("[STOP] Signet stopped (recovered without PID file).")
+                return
             print(f"[WARN] No PID file at {ctx.pid_file}, but {ctx.local_health} is still responding (HTTP 200).")
             sys.exit(1)
         print("[STOP] Signet is not running (no PID file).")

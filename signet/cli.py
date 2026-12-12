@@ -414,6 +414,12 @@ def _cleanup_pid_file(pid_file: Path | None, *, expected_server_pid: int | None)
         data = json.loads(pid_file.read_text(encoding="utf-8"))
         if expected_server_pid is not None and int(data.get("server_pid") or 0) != int(expected_server_pid):
             return
+        # The ctl supervisor writes the same file with its own supervisor_pid;
+        # `signet up` exiting must not delete the supervisor's pid file, or
+        # a later `signet restart` cannot find the running gateway.
+        sup_pid = int(data.get("supervisor_pid") or 0)
+        if sup_pid and sup_pid != os.getpid():
+            return
     except Exception:
         pass
     try:

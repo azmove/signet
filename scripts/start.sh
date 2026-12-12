@@ -1,8 +1,8 @@
 #!/bin/bash
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:$PATH"
 # 启动 Signet 内网版：网关 + Tailscale Serve（仅内网）
-# 网关用已安装的 Signet 构建（在仓库根目录 uv tool install --force --reinstall .），不依赖 PyPI，
-# 上游更新或下线都不会影响本机启动。
+# 网关用已安装的 Signet 构建（在仓库根目录 uv tool install --force --reinstall .），
+# 独立项目，不依赖 PyPI 或任何上游。
 # 本脚本由 launchd 常驻监督：网关已在跑时轮询等待，端口空了就拉起；
 # 网关退出后 launchd 会重新拉起本脚本。唯一入口是 launchd，
 # 双击 启动网关.command 会 kickstart launchd 任务，不要直接跑本脚本。
@@ -19,7 +19,8 @@ ensure_serve() {
     fi
     sleep 1
   done
-  tailscale serve --bg --https=443 http://127.0.0.1:8787
+  # serve 配置跨重启保留；发布失败只警告，不挡网关启动
+  tailscale serve --bg --https=443 http://127.0.0.1:8787 || echo "警告：tailscale serve 发布失败，网关继续启动，稍后手动检查 serve status"
 }
 
 signet_up() {

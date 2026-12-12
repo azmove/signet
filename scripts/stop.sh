@@ -11,6 +11,8 @@ fi
 sleep 2
 if curl -sk -o /dev/null "http://127.0.0.1:8787/health" 2>/dev/null; then
   echo "仍有网关进程在监听 8787，强制停止..."
+  pkill -f "signet/ctl.py run" || true
+  pkill -f "signet/server.py" || true
   pkill -f "signet up" || true
   sleep 2
 fi
